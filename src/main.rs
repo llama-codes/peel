@@ -6,6 +6,10 @@ compile_error!("Peel currently supports Windows only");
 mod native;
 mod selector;
 mod cutout;
+mod toolbar;
+mod export;
+mod composition;
+mod editor;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -236,6 +240,7 @@ impl CaptureController {
 
         self.hide_cutouts();
         *lock(&cutout.dismiss_handle) = Some(cutout.handle.clone());
+        cutout.handle.set_display(DisplayTarget::Native(NativeDisplayId::Windows(cutout.monitor.handle)));
         cutout.handle.set_placement(Some(layout.placement));
         cutout.handle.set_input(OverlayInput::Regions);
         cutout.handle.update(move |state, _| {
@@ -270,6 +275,7 @@ impl CaptureController {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     native::set_dpi_awareness();
     let monitors = native::enumerate_monitors()?;
+    let available_monitors = monitors.clone();
 
     let mut app = App::new(AppSpec::new("Peel", (1.0, 1.0), || (), empty_view)).windowless();
     let mut overlays = Vec::with_capacity(monitors.len());
@@ -319,7 +325,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .interactive(true);
         let cutout_handle = app.overlay(
             cutout_spec,
-            CutoutState::new(Arc::clone(&dismiss_handle), Arc::clone(&visible)),
+            CutoutState::new(
+                Arc::clone(&dismiss_handle),
+                Arc::clone(&visible),
+                monitor,
+                available_monitors.clone(),
+            ),
         );
         cutouts.push(CutoutOverlay {
             monitor,

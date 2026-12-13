@@ -1,22 +1,25 @@
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDIBits, GetMonitorInfoW,
-    GetDC, HDC, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
+    BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BITMAPV5HEADER, BitBlt, CAPTUREBLT,
+    CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDIBits, GetMonitorInfoW, GetDC, HDC, HMONITOR, LCS_GM_IMAGES,
+    MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
-use windows_sys::Win32::System::Ole::CF_DIB;
+use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI, GetDpiForMonitor,
     SetProcessDpiAwarenessContext,
@@ -25,9 +28,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
     VK_ESCAPE, VK_LBUTTON,
 };
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    CommDlgExtendedError, GetSaveFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PeekMessageW, PM_REMOVE,
-    TranslateMessage, WM_HOTKEY, GetCursorPos, HWND_MESSAGE,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowRect, MSG,
+    PeekMessageW, PM_REMOVE, TranslateMessage, WM_HOTKEY, WindowFromPoint, HWND_MESSAGE,
 };
 use windows_sys::core::BOOL;
 
@@ -307,23 +314,36 @@ fn capture_monitor(monitor: Monitor) -> Result<Vec<u8>, String> {
 }
 
 pub fn write_clipboard_dib(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-    let width_i32 = i32::try_from(width).map_err(|_| "Crop is too wide")?;
-    let height_i32 = i32::try_from(height).map_err(|_| "Crop is too tall")?;
-    let width_usize = width as usize;
-    let height_usize = height as usize;
-    if width == 0
-        || height == 0
-        || width_usize
-            .checked_mul(height_usize)
-            .and_then(|n| n.checked_mul(4))
-            != Some(rgba.len())
-    {
-        return Err("Crop pixel buffer does not match its dimensions".into());
-    }
+    publish_clipboard(vec![(CF_DIB as u32, dib24(width, height, rgba)?)])
+}
 
-    let row_bytes = width_usize.checked_mul(3).ok_or("Crop is too wide")?;
-    let stride = row_bytes.checked_add(3).ok_or("Crop is too wide")? & !3;
-    let image_bytes = stride.checked_mul(height_usize).ok_or("Crop is too large")?;
+pub fn write_clipboard_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    publish_clipboard(vec![
+        (CF_DIBV5 as u32, dibv5(width, height, rgba)?),
+        (CF_DIB as u32, dib24(width, height, rgba)?),
+    ])
+}
+
+fn validate_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<(i32, i32), String> {
+    let width_i32 = i32::try_from(width).map_err(|_| "Image is too wide")?;
+    let height_i32 = i32::try_from(height).map_err(|_| "Image is too tall")?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("Image is too large")?;
+    if width == 0 || height == 0 || expected != rgba.len() {
+        return Err("Image pixel buffer does not match its dimensions".into());
+    }
+    Ok((width_i32, height_i32))
+}
+
+fn dib24(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let (width_i32, height_i32) = validate_rgba(width, height, rgba)?;
+    let width = width as usize;
+    let height = height as usize;
+    let row_bytes = width.checked_mul(3).ok_or("Image is too wide")?;
+    let stride = row_bytes.checked_add(3).ok_or("Image is too wide")? & !3;
+    let image_bytes = stride.checked_mul(height).ok_or("Image is too large")?;
     let header = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: width_i32,
@@ -331,7 +351,7 @@ pub fn write_clipboard_dib(width: u32, height: u32, rgba: &[u8]) -> Result<(), S
         biPlanes: 1,
         biBitCount: 24,
         biCompression: BI_RGB,
-        biSizeImage: u32::try_from(image_bytes).map_err(|_| "Crop is too large")?,
+        biSizeImage: u32::try_from(image_bytes).map_err(|_| "Image is too large")?,
         ..Default::default()
     };
     let mut dib = vec![0u8; size_of::<BITMAPINFOHEADER>() + image_bytes];
@@ -342,54 +362,93 @@ pub fn write_clipboard_dib(width: u32, height: u32, rgba: &[u8]) -> Result<(), S
             size_of::<BITMAPINFOHEADER>(),
         );
     }
-    for y in 0..height_usize {
-        let source_y = height_usize - y - 1;
-        let source = source_y * width_usize * 4;
+    for y in 0..height {
+        let source_y = height - y - 1;
+        let source = source_y * width * 4;
         let target = size_of::<BITMAPINFOHEADER>() + y * stride;
-        for x in 0..width_usize {
+        for x in 0..width {
             let src = source + x * 4;
             let dst = target + x * 3;
             dib[dst..dst + 3].copy_from_slice(&[rgba[src + 2], rgba[src + 1], rgba[src]]);
         }
     }
+    Ok(dib)
+}
 
-    let global: HGLOBAL = unsafe { GlobalAlloc(GMEM_MOVEABLE, dib.len()) };
-    if global.is_null() {
-        return Err(last_error("GlobalAlloc"));
-    }
-    let destination = unsafe { GlobalLock(global) };
-    if destination.is_null() {
-        let error = last_error("GlobalLock");
-        unsafe { GlobalFree(global); }
-        return Err(error);
-    }
+fn dibv5(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let (width_i32, height_i32) = validate_rgba(width, height, rgba)?;
+    let image_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("Image is too large")?;
+    let header_size = size_of::<BITMAPV5HEADER>();
+    let header = BITMAPV5HEADER {
+        bV5Size: header_size as u32,
+        bV5Width: width_i32,
+        bV5Height: height_i32,
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5SizeImage: u32::try_from(image_bytes).map_err(|_| "Image is too large")?,
+        bV5RedMask: 0x00ff0000,
+        bV5GreenMask: 0x0000ff00,
+        bV5BlueMask: 0x000000ff,
+        bV5AlphaMask: 0xff000000,
+        bV5CSType: 0x7352_4742,
+        bV5Intent: LCS_GM_IMAGES as u32,
+        ..Default::default()
+    };
+    let mut dib = vec![0u8; header_size + image_bytes];
     unsafe {
-        std::ptr::copy_nonoverlapping(dib.as_ptr(), destination.cast::<u8>(), dib.len());
-        GlobalUnlock(global);
+        std::ptr::copy_nonoverlapping(
+            (&header as *const BITMAPV5HEADER).cast::<u8>(),
+            dib.as_mut_ptr(),
+            header_size,
+        );
+    }
+    for y in 0..height as usize {
+        let source_y = height as usize - y - 1;
+        let source = source_y * width as usize * 4;
+        let target = header_size + y * width as usize * 4;
+        for x in 0..width as usize {
+            let src = source + x * 4;
+            let dst = target + x * 4;
+            dib[dst..dst + 4].copy_from_slice(&[rgba[src + 2], rgba[src + 1], rgba[src], rgba[src + 3]]);
+        }
+    }
+    Ok(dib)
+}
+
+fn publish_clipboard(formats: Vec<(u32, Vec<u8>)>) -> Result<(), String> {
+    let mut pending: Vec<(u32, HGLOBAL)> = Vec::with_capacity(formats.len());
+    for (format, bytes) in formats {
+        let global: HGLOBAL = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
+        if global.is_null() {
+            free_clipboard_globals(&pending);
+            return Err(last_error("GlobalAlloc"));
+        }
+        let destination = unsafe { GlobalLock(global) };
+        if destination.is_null() {
+            let error = last_error("GlobalLock");
+            unsafe { GlobalFree(global); }
+            free_clipboard_globals(&pending);
+            return Err(error);
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination.cast::<u8>(), bytes.len());
+            GlobalUnlock(global);
+        }
+        pending.push((format, global));
     }
 
     let owner_window = unsafe {
         const STATIC_CLASS: [u16; 7] = [83, 84, 65, 84, 73, 67, 0];
         const EMPTY_TITLE: [u16; 1] = [0];
-        CreateWindowExW(
-            0,
-            STATIC_CLASS.as_ptr(),
-            EMPTY_TITLE.as_ptr(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
-            null_mut(),
-            null_mut(),
-            null(),
-        )
+        CreateWindowExW(0, STATIC_CLASS.as_ptr(), EMPTY_TITLE.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), null())
     };
     if owner_window.is_null() {
-        let error = last_error("CreateWindowExW clipboard owner");
-        unsafe { GlobalFree(global); }
-        return Err(error);
+        free_clipboard_globals(&pending);
+        return Err(last_error("CreateWindowExW clipboard owner"));
     }
 
     let mut opened = false;
@@ -402,8 +461,8 @@ pub fn write_clipboard_dib(width: u32, height: u32, rgba: &[u8]) -> Result<(), S
     }
     if !opened {
         let error = last_error("OpenClipboard");
-        unsafe { GlobalFree(global); }
         unsafe { DestroyWindow(owner_window); }
+        free_clipboard_globals(&pending);
         return Err(error);
     }
 
@@ -411,30 +470,110 @@ pub fn write_clipboard_dib(width: u32, height: u32, rgba: &[u8]) -> Result<(), S
         let error = last_error("EmptyClipboard");
         unsafe {
             CloseClipboard();
-            GlobalFree(global);
             DestroyWindow(owner_window);
         }
+        free_clipboard_globals(&pending);
         return Err(error);
     }
 
-    let result = unsafe { SetClipboardData(CF_DIB as u32, global as _) };
-    if result.is_null() {
-        let error = last_error("SetClipboardData");
-        unsafe {
-            CloseClipboard();
-            GlobalFree(global);
-            DestroyWindow(owner_window);
+    let mut transferred = false;
+    let mut last_failure = None;
+    for (format, global) in &mut pending {
+        if unsafe { SetClipboardData(*format, *global as _) }.is_null() {
+            last_failure = Some(last_error("SetClipboardData"));
+        } else {
+            *global = null_mut();
+            transferred = true;
         }
-        return Err(error);
     }
-
     let closed = unsafe { CloseClipboard() } != 0;
     let close_error = if closed { None } else { Some(last_error("CloseClipboard")) };
     unsafe { DestroyWindow(owner_window); }
+    free_clipboard_globals(&pending);
     if let Some(error) = close_error {
         return Err(error);
     }
+    if !transferred {
+        return Err(last_failure.unwrap_or_else(|| "No clipboard image format was accepted".into()));
+    }
     Ok(())
+}
+
+fn free_clipboard_globals(globals: &[(u32, HGLOBAL)]) {
+    for (_, global) in globals {
+        if !global.is_null() {
+            unsafe { GlobalFree(*global); }
+        }
+    }
+}
+
+pub fn window_rect_under_cursor() -> Option<RectPx> {
+    let mut cursor: POINT = unsafe { zeroed() };
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return None;
+    }
+    let window = unsafe { WindowFromPoint(cursor) };
+    if window.is_null() {
+        return None;
+    }
+    let mut rect: RECT = unsafe { zeroed() };
+    if unsafe { GetWindowRect(window, &mut rect) } == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
+        return None;
+    }
+    Some(RectPx { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom })
+}
+
+pub fn save_png_path() -> Result<Option<PathBuf>, String> {
+    let filter: Vec<u16> = "PNG Image\0*.png\0\0".encode_utf16().collect();
+    let title: Vec<u16> = "Save Peel cutout as PNG\0".encode_utf16().collect();
+    let default_extension: Vec<u16> = "png\0".encode_utf16().collect();
+    let mut file_name = vec![0u16; 32_768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        // This runs from a Rune hit region; owning the dialog keeps it above the topmost overlay.
+        hwndOwner: window_under_cursor(),
+        lpstrFilter: filter.as_ptr(),
+        nFilterIndex: 1,
+        lpstrFile: file_name.as_mut_ptr(),
+        nMaxFile: file_name.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+        lpstrDefExt: default_extension.as_ptr(),
+        ..Default::default()
+    };
+
+    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        return if error == 0 {
+            Ok(None)
+        } else {
+            Err(format!("Windows Save As dialog failed with error 0x{error:08x}"))
+        };
+    }
+
+    let length = file_name.iter().position(|unit| *unit == 0).unwrap_or(file_name.len());
+    if length == 0 {
+        return Err("Windows Save As dialog returned an empty path".into());
+    }
+    let path = PathBuf::from(OsString::from_wide(&file_name[..length]));
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("png"))
+    {
+        return Err("Choose a filename with the .png extension".into());
+    }
+    Ok(Some(path))
+}
+
+fn window_under_cursor() -> HWND {
+    let mut cursor: POINT = unsafe { zeroed() };
+    unsafe {
+        if GetCursorPos(&mut cursor) == 0 {
+            null_mut()
+        } else {
+            WindowFromPoint(cursor)
+        }
+    }
 }
 
 pub fn spawn_input_monitor<F, H>(
