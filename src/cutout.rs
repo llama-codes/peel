@@ -9,32 +9,38 @@ use rune::{
 use crate::composition::{self, AspectRatio, Background, Settings};
 use crate::editor::{self, EditorLayout};
 use crate::native::{Monitor, Point, RectPx};
-use crate::{export, native, toolbar};
+use crate::{export, magic, native, toolbar};
 
-static LIFT: LazyLock<[Beat; 49]> = LazyLock::new(|| {
+static LIFT: LazyLock<[Beat; 43]> = LazyLock::new(|| {
     let spring = Spring::new(0.32, 0.25);
+    // Normalize the spring's impulse so the peak reaches the intended 4% lift.
+    let peak = (1..=42)
+        .map(|i| spring.sample(0.0, 1.0, 0.0, i as f32 / 120.0).0)
+        .fold(f32::EPSILON, f32::max);
     std::array::from_fn(|i| {
-        let t = i as f64 / 120.0;
-        let (lift, _) = spring.sample(0.0, 1.6, 0.0, t as f32);
-        Beat::new(t)
-            .scale(1.0 + lift)
-            .translate(0.0, -64.0 * lift)
+        let t = i as f32 / 120.0;
+        let lift = if i == 42 { 0.0 } else { spring.sample(0.0, 1.0, 0.0, t).0 / peak };
+        Beat::new(t as f64)
+            .scale(1.0 + lift * 0.04)
+            .translate(0.0, -8.0 * lift)
+            .rotate(0.028 * lift)
             .easing(Easing::LINEAR)
     })
 });
 
 const LIFT_SHADOW: &[ShadowBeat] = &[
-    ShadowBeat::new(0.0).offset(0.0, 4.0).blur(10.0).alpha(0.22),
+    ShadowBeat::new(0.0).offset(0.0, 8.0).blur(18.0).alpha(1.0),
     ShadowBeat::new(0.06)
         .offset(0.0, 12.0)
         .blur(24.0)
-        .alpha(0.48)
+        .alpha(1.35)
         .easing(Easing::EASE_OUT),
     ShadowBeat::new(0.3)
-        .offset(0.0, 8.0)
-        .blur(18.0)
-        .alpha(0.34)
+        .offset(0.0, 9.0)
+        .blur(20.0)
+        .alpha(1.08)
         .easing(Easing::EASE_OUT),
+    ShadowBeat::new(0.35).offset(0.0, 8.0).blur(18.0).alpha(1.0),
 ];
 
 const SHADOW: Shadow = Shadow {
@@ -42,7 +48,7 @@ const SHADOW: Shadow = Shadow {
     y: 8.0,
     blur: 18.0,
     spread: 0.0,
-    color: Color::BLACK,
+    color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.28 },
     inset: false,
 };
 
@@ -53,11 +59,14 @@ const CONTROL_GAP: f32 = 8.0;
 const FRAME_RADIUS: f32 = 8.0;
 const IMAGE_INSET: f32 = 1.5;
 const RESULT_MARGIN: f32 = 20.0;
+const MAGIC_PADDING: f32 = 84.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Feedback {
     Copied,
     Saved,
+    CopyFailed,
+    SaveFailed,
     Failed,
 }
 
@@ -75,10 +84,12 @@ pub struct CutoutLayout {
     pub frame_rect: RectPx,
     pub editor: Option<EditorLayout>,
     pub monitor: Monitor,
+    pub magic_enabled: bool,
+    pub magic_corner: usize,
 }
 
 impl CutoutLayout {
-    pub fn new(monitor: Monitor, selection: RectPx) -> Option<Self> {
+    pub fn new(monitor: Monitor, selection: RectPx, release_point: Point, reduced_motion: bool) -> Option<Self> {
         let selection = selection.intersect(monitor.bounds())?;
         let (scale_x, scale_y) = monitor.scale();
         let bounds = monitor.bounds();
@@ -90,8 +101,10 @@ impl CutoutLayout {
             .min(1.0);
         let toolbar_width_px = points_to_pixels(toolbar::WIDTH * toolbar_scale, scale_x).min(monitor.width);
         let toolbar_height_px = points_to_pixels(toolbar::HEIGHT * toolbar_scale, scale_y).min(monitor.height);
-        let shadow_x_px = points_to_pixels(SHADOW_PADDING, scale_x) + selection.width() / 50;
-        let shadow_y_px = points_to_pixels(SHADOW_PADDING, scale_y) + selection.height() / 50;
+        let magic_padding_x = if reduced_motion { 0 } else { points_to_pixels(MAGIC_PADDING, scale_x) };
+        let magic_padding_y = if reduced_motion { 0 } else { points_to_pixels(MAGIC_PADDING, scale_y) };
+        let shadow_x_px = points_to_pixels(SHADOW_PADDING, scale_x) + magic_padding_x + selection.width() / 50;
+        let shadow_y_px = points_to_pixels(SHADOW_PADDING, scale_y) + magic_padding_y + selection.height() / 50;
         let close_gap_px = points_to_pixels(CLOSE_GAP, scale_y);
         let close = close_rect(bounds, selection, close_width_px, close_height_px, close_gap_px);
         let toolbar = toolbar_rect(
@@ -156,6 +169,9 @@ impl CutoutLayout {
             frame_rect,
             editor: None,
             monitor,
+            magic_enabled: !reduced_motion,
+            magic_corner: usize::from(release_point.x >= selection.left + selection.width() / 2)
+                + 2 * usize::from(release_point.y >= selection.top + selection.height() / 2),
         })
     }
 
@@ -179,6 +195,8 @@ impl CutoutLayout {
             frame_rect,
             editor: Some(editor),
             monitor,
+            magic_enabled: false,
+            magic_corner: 0,
         })
     }
 
@@ -233,6 +251,8 @@ impl CutoutLayout {
             frame_rect,
             editor: None,
             monitor,
+            magic_enabled: false,
+            magic_corner: 0,
         })
     }
 }
@@ -395,7 +415,7 @@ impl CutoutState {
             Ok(()) => self.set_feedback(Some(Feedback::Copied)),
             Err(error) => {
                 eprintln!("Peel: clipboard copy failed: {error}");
-                self.set_feedback(Some(Feedback::Failed));
+                self.set_feedback(Some(Feedback::CopyFailed));
             }
         }
     }
@@ -407,7 +427,7 @@ impl CutoutState {
             Ok(false) => self.set_feedback(None),
             Err(error) => {
                 eprintln!("Peel: PNG save failed: {error}");
-                self.set_feedback(Some(Feedback::Failed));
+                self.set_feedback(Some(Feedback::SaveFailed));
             }
         }
     }
@@ -513,18 +533,29 @@ pub fn view(state: &CutoutState, _cx: &mut Cx<CutoutState>) -> El {
     };
     let inner_width = (layout.image_size.0 - image_inset * 2.0).max(0.1);
     let inner_height = (layout.image_size.1 - image_inset * 2.0).max(0.1);
-    let image_element = el()
+    let mut image_element = el()
         .key(format!("peel-cutout-{}", state.generation))
         .absolute(layout.image_origin.0, layout.image_origin.1)
         .size(layout.image_size.0, layout.image_size.1)
         .radius(FRAME_RADIUS)
-        .border(image_inset, Color { r: 0.62, g: 0.53, b: 0.94, a: 1.0 })
-        .box_shadow(SHADOW)
         .hit()
         .window_drag()
-        .cursor(Cursor::Grab)
-        .sequence(Sequence::new(&*LIFT).release())
-        .shadow_sequence(ShadowSequence::new(LIFT_SHADOW))
+        .cursor(Cursor::Grab);
+    // Rune stores a single animation track per element. Carry the shadow
+    // inside the moving frame so it can deepen independently of the lift.
+    let mut frame = el()
+        .key("peel-result-frame")
+        .absolute(0.0, 0.0)
+        .size(layout.image_size.0, layout.image_size.1)
+        .radius(FRAME_RADIUS)
+        .border(image_inset, Color { r: 0.62, g: 0.53, b: 0.94, a: 1.0 })
+        .box_shadow(SHADOW);
+    if layout.magic_enabled {
+        image_element = image_element.sequence(Sequence::new(&*LIFT).delay(0.15).release());
+        frame = frame.shadow_sequence(ShadowSequence::new(LIFT_SHADOW).delay(0.15).release());
+    }
+    image_element = image_element
+        .child(frame)
         .child(
             el()
                 .key("peel-result-pixels")
@@ -545,7 +576,7 @@ pub fn view(state: &CutoutState, _cx: &mut Cx<CutoutState>) -> El {
         );
 
     let close = close_button(layout.close_origin, layout.close_size);
-    let root = el()
+    let mut root = el()
         .size(layout.frame_size.0, layout.frame_size.1)
         .on_hover_change(|state: &mut CutoutState, inside, _| {
             if inside {
@@ -555,8 +586,17 @@ pub fn view(state: &CutoutState, _cx: &mut Cx<CutoutState>) -> El {
                 state.set_feedback(None);
             }
         })
-        .child(image_element)
-        .child(close);
+        .child(image_element);
+    if layout.magic_enabled {
+        root = root.child(magic::view(
+            state.generation,
+            layout.frame_size,
+            layout.image_origin,
+            layout.image_size,
+            layout.magic_corner,
+        ));
+    }
+    root = root.child(close);
     if state.toolbar_visible {
         root.child(toolbar::view(state, layout.toolbar_origin, layout.toolbar_scale))
     } else {
@@ -573,24 +613,15 @@ fn close_button(origin: (f32, f32), size: (f32, f32)) -> El {
         .fill(Color { r: 0.12, g: 0.11, b: 0.16, a: 0.96 })
         .border(1.0, Color { r: 0.76, g: 0.73, b: 0.86, a: 0.9 })
         .hit()
+        .role("button")
+        .label("Close cutout")
+        .help("Dismiss the cutout")
+        .focusable(true)
+        .press_on_return()
         .cursor(Cursor::Pointer)
         .on_press(|state: &mut CutoutState| state.dismiss())
-        .child(
-            el()
-                .absolute(size.0 * 0.29, size.1 * 0.46)
-                .size(size.0 * 0.42, 1.6)
-                .radius(1.0)
-                .fill(Color::WHITE)
-                .rotate(std::f32::consts::FRAC_PI_4),
-        )
-        .child(
-            el()
-                .absolute(size.0 * 0.29, size.1 * 0.46)
-                .size(size.0 * 0.42, 1.6)
-                .radius(1.0)
-                .fill(Color::WHITE)
-                .rotate(-std::f32::consts::FRAC_PI_4),
-        )
+        .child(crate::icons::view(crate::icons::Icon::Close, Color::WHITE, size.0 * 0.6)
+            .absolute(size.0 * 0.2, size.1 * 0.2))
 }
 
 fn center_for(layout: CutoutLayout, frame: RectPx, monitor: Monitor) -> Point {

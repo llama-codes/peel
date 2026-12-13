@@ -34,7 +34,8 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowRect, MSG,
-    PeekMessageW, PM_REMOVE, TranslateMessage, WM_HOTKEY, WindowFromPoint, HWND_MESSAGE,
+    PeekMessageW, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    TranslateMessage, WM_HOTKEY, WindowFromPoint, HWND_MESSAGE,
 };
 use windows_sys::core::BOOL;
 
@@ -167,6 +168,20 @@ impl DesktopCapture {
 pub fn set_dpi_awareness() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub fn reduced_motion() -> bool {
+    let mut animations = 1i32;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to this aligned local value.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animations as *mut i32).cast(),
+            0,
+        ) != 0
+            && animations == 0
     }
 }
 

@@ -10,6 +10,8 @@ mod toolbar;
 mod export;
 mod composition;
 mod editor;
+mod icons;
+mod magic;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -210,7 +212,7 @@ impl CaptureController {
             let controller = Arc::clone(self);
             overlay.handle.after_hidden(move |_, _| {
                 if let Some((selection, (width, height, pixels))) = completed_crop {
-                    controller.show_cutout(overlay_index, selection, width, height, pixels);
+                    controller.show_cutout(overlay_index, selection, cursor, width, height, pixels);
                 }
                 let mut active = lock(&controller.active);
                 if active.as_ref().is_some_and(|session| session.overlay_index == overlay_index) {
@@ -234,9 +236,9 @@ impl CaptureController {
         }
     }
 
-    fn show_cutout(&self, overlay_index: usize, selection: RectPx, width: u32, height: u32, rgba: Vec<u8>) {
+    fn show_cutout(&self, overlay_index: usize, selection: RectPx, release_point: Point, width: u32, height: u32, rgba: Vec<u8>) {
         let cutout = &self.cutouts[overlay_index];
-        let Some(layout) = CutoutLayout::new(cutout.monitor, selection) else { return };
+        let Some(layout) = CutoutLayout::new(cutout.monitor, selection, release_point, native::reduced_motion()) else { return };
 
         self.hide_cutouts();
         *lock(&cutout.dismiss_handle) = Some(cutout.handle.clone());
@@ -322,6 +324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let cutout_spec = OverlaySpec::new("Peel cutout", (1.0, 1.0), cutout::view)
             .options(cutout_options)
+            .animate_reveal()
             .interactive(true);
         let cutout_handle = app.overlay(
             cutout_spec,

@@ -2,8 +2,9 @@ use std::sync::LazyLock;
 
 use rune::{Color, Cursor, El, Pixels, Shadow, SurfaceFit, TextStyle, el, text};
 
-use crate::composition::{AspectRatio, Background, Settings};
+use crate::composition::{AspectRatio, Background};
 use crate::cutout::CutoutState;
+use crate::icons::{self, Icon};
 use crate::toolbar;
 
 const WIDTH: f32 = 820.0;
@@ -14,13 +15,13 @@ const PREVIEW_TOP: f32 = 60.0;
 const PREVIEW_WIDTH: f32 = 520.0;
 const PREVIEW_HEIGHT: f32 = 444.0;
 
-const PANEL: Color = Color { r: 0.071, g: 0.067, b: 0.098, a: 0.985 };
-const PANEL_BORDER: Color = Color { r: 0.48, g: 0.44, b: 0.61, a: 0.78 };
+const PANEL: Color = Color { r: 0.035, g: 0.030, b: 0.055, a: 0.985 };
+const PANEL_BORDER: Color = Color { r: 0.22, g: 0.19, b: 0.32, a: 0.72 };
 const TEXT: Color = Color { r: 0.94, g: 0.93, b: 0.98, a: 1.0 };
 const MUTED: Color = Color { r: 0.68, g: 0.67, b: 0.76, a: 1.0 };
 const ACCENT: Color = Color { r: 0.69, g: 0.60, b: 1.0, a: 1.0 };
-const CONTROL: Color = Color { r: 0.15, g: 0.14, b: 0.20, a: 1.0 };
-const CONTROL_BORDER: Color = Color { r: 0.43, g: 0.40, b: 0.52, a: 0.78 };
+const CONTROL: Color = Color { r: 0.073, g: 0.063, b: 0.115, a: 1.0 };
+const CONTROL_BORDER: Color = Color { r: 0.19, g: 0.17, b: 0.26, a: 0.50 };
 const PREVIEW: Color = Color { r: 0.10, g: 0.095, b: 0.14, a: 1.0 };
 static PREVIEW_CHECKER: LazyLock<Pixels> = LazyLock::new(|| {
     let mut rgba = vec![0u8; 32 * 32 * 4];
@@ -197,7 +198,7 @@ fn settings_panel(state: &CutoutState, layout: EditorLayout) -> El {
     ];
     let tile_gap = 4.0 * s;
     let tile_width = (inner_width - tile_gap * 3.0) / 4.0;
-    let tile_height = 43.0 * s;
+    let tile_height = 57.0 * s;
     for (index, background) in backgrounds.into_iter().enumerate() {
         let column = index % 4;
         let row = index / 4;
@@ -207,8 +208,14 @@ fn settings_panel(state: &CutoutState, layout: EditorLayout) -> El {
         panel = panel.child(background_tile(background, state.settings.background, x, y, width, tile_height, s));
     }
 
-    panel = panel.child(label("ASPECT", 9.0 * s, 650.0, MUTED).key("peel-editor-aspect-title").absolute(inner_left - left, 169.0 * s));
+    panel = panel.child(label("ASPECT", 9.0 * s, 650.0, MUTED).key("peel-editor-aspect-title").absolute(inner_left - left, 210.0 * s));
     let aspect_labels = ["Orig", "Square", "16:9", "4:5"];
+    let aspect_help = [
+        "Keep the original image proportions",
+        "Use a square aspect ratio",
+        "Use a 16:9 landscape aspect ratio",
+        "Use a 4:5 portrait aspect ratio",
+    ];
     let aspect_values = [
         AspectRatio::Original,
         AspectRatio::Square,
@@ -223,8 +230,9 @@ fn settings_panel(state: &CutoutState, layout: EditorLayout) -> El {
             choice_button(
                 format!("peel-editor-aspect-{}", aspect_labels[index]),
                 aspect_labels[index],
+                aspect_help[index],
                 x,
-                184.0 * s,
+                228.0 * s,
                 aspect_width,
                 30.0 * s,
                 state.settings.aspect == aspect_values[index],
@@ -238,7 +246,7 @@ fn settings_panel(state: &CutoutState, layout: EditorLayout) -> El {
         "Padding",
         state.settings.padding,
         inner_left - left,
-        231.0 * s,
+        291.0 * s,
         inner_width,
         s,
         "peel-editor-padding",
@@ -249,7 +257,7 @@ fn settings_panel(state: &CutoutState, layout: EditorLayout) -> El {
         "Corners",
         state.settings.corners,
         inner_left - left,
-        291.0 * s,
+        359.0 * s,
         inner_width,
         s,
         "peel-editor-corners",
@@ -260,7 +268,7 @@ fn settings_panel(state: &CutoutState, layout: EditorLayout) -> El {
         "Shadow",
         state.settings.shadow,
         inner_left - left,
-        351.0 * s,
+        427.0 * s,
         inner_width,
         s,
         "peel-editor-shadow",
@@ -269,14 +277,13 @@ fn settings_panel(state: &CutoutState, layout: EditorLayout) -> El {
     ));
 
     panel.child(
-        choice_button(
-            "peel-editor-reset-original".to_owned(),
+        step_button(
+            "peel-editor-reset-original".into(),
             "Reset to original",
-            inner_left - left,
-            454.0 * s,
-            inner_width,
-            30.0 * s,
-            state.settings == Settings::default(),
+            Icon::Undo,
+            width - 82.0 * s,
+            8.0 * s,
+            32.0 * s,
             s,
             CutoutState::reset_original,
         ),
@@ -303,10 +310,15 @@ fn background_tile(
         .border(1.0 * scale, if selected == background { ACCENT } else { CONTROL_BORDER })
         .hover_border(ACCENT)
         .hit()
+        .role("button")
+        .label(name)
+        .help(name)
+        .focusable(true)
+        .press_on_return()
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut CutoutState| state.set_background(background));
 
-    let swatch_height = 24.0 * scale;
+    let swatch_height = 34.0 * scale;
     if background == Background::Transparent {
         tile = tile.child(
             el().absolute(scale, scale)
@@ -345,9 +357,14 @@ fn setting_row(
     decrease: fn(&mut CutoutState),
     increase: fn(&mut CutoutState),
 ) -> El {
-    let button_size = 28.0 * scale;
+    let button_size = 32.0 * scale;
     let value_width = 42.0 * scale;
     let title_width = width - button_size * 2.0 - value_width - 12.0 * scale;
+    let (decrease_help, increase_help) = match title {
+        "Padding" => ("Decrease padding", "Increase padding"),
+        "Corners" => ("Decrease corners", "Increase corners"),
+        _ => ("Decrease shadow", "Increase shadow"),
+    };
     el()
         .key(format!("{key}-row"))
         .absolute(x, y)
@@ -360,7 +377,8 @@ fn setting_row(
         )
         .child(step_button(
             format!("{key}-minus"),
-            "−",
+            decrease_help,
+            Icon::Minus,
             title_width + value_width + 4.0 * scale,
             0.0,
             button_size,
@@ -369,7 +387,8 @@ fn setting_row(
         ))
         .child(step_button(
             format!("{key}-plus"),
-            "+",
+            increase_help,
+            Icon::Plus,
             title_width + value_width + 8.0 * scale + button_size,
             0.0,
             button_size,
@@ -380,7 +399,8 @@ fn setting_row(
 
 fn step_button(
     key: String,
-    label: &'static str,
+    help: &'static str,
+    icon: Icon,
     x: f32,
     y: f32,
     size: f32,
@@ -396,15 +416,20 @@ fn step_button(
         .border(1.0 * scale, CONTROL_BORDER)
         .hover_fill(Color { r: 0.25, g: 0.22, b: 0.34, a: 1.0 })
         .hit()
+        .role("button")
+        .label(help)
+        .help(help)
+        .focusable(true)
+        .press_on_return()
         .cursor(Cursor::Pointer)
         .on_press(action)
-        .center()
-        .child(text(label).font(TextStyle::new(16.0 * scale, 550.0)).color(TEXT))
+        .child(icons::view(icon, TEXT, 18.0 * scale).absolute(7.0 * scale, 7.0 * scale))
 }
 
 fn choice_button(
     key: String,
     label: &'static str,
+    help: &'static str,
     x: f32,
     y: f32,
     width: f32,
@@ -422,6 +447,11 @@ fn choice_button(
         .border(1.0 * scale, if selected { ACCENT } else { CONTROL_BORDER })
         .hover_border(ACCENT)
         .hit()
+        .role("button")
+        .label(label)
+        .help(help)
+        .focusable(true)
+        .press_on_return()
         .cursor(Cursor::Pointer)
         .on_press(action)
         .center()
@@ -438,24 +468,15 @@ fn close_button(origin: (f32, f32), size: (f32, f32)) -> El {
         .border(1.0, Color { r: 0.86, g: 0.69, b: 0.79, a: 0.88 })
         .hover_fill(Color { r: 0.42, g: 0.20, b: 0.31, a: 1.0 })
         .hit()
+        .role("button")
+        .label("Close cutout")
+        .help("Dismiss the cutout")
+        .focusable(true)
+        .press_on_return()
         .cursor(Cursor::Pointer)
         .on_press(|state: &mut CutoutState| state.dismiss())
-        .child(
-            el()
-                .absolute(size.0 * 0.29, size.1 * 0.46)
-                .size(size.0 * 0.42, 1.6)
-                .radius(1.0)
-                .fill(Color::WHITE)
-                .rotate(std::f32::consts::FRAC_PI_4),
-        )
-        .child(
-            el()
-                .absolute(size.0 * 0.29, size.1 * 0.46)
-                .size(size.0 * 0.42, 1.6)
-                .radius(1.0)
-                .fill(Color::WHITE)
-                .rotate(-std::f32::consts::FRAC_PI_4),
-        )
+        .child(icons::view(Icon::Close, Color::WHITE, 14.0 * size.0.min(size.1) / 28.0)
+            .absolute(size.0 * 0.25, size.1 * 0.25))
 }
 
 fn label(value: &str, size: f32, weight: f32, color: Color) -> El {
