@@ -11,22 +11,21 @@ pub struct SelectorState {
 }
 
 pub fn view(state: &SelectorState, _cx: &mut Cx<SelectorState>) -> El {
+    // Prewarm a transparent surface. Only dim a complete frozen frame.
+    let Some(screenshot) = &state.screenshot else { return el() };
     let monitor = state.monitor;
     let (scale_x, scale_y) = monitor.scale();
     let (width, height) = monitor.logical_size();
     let mut root = el()
         .size(width, height)
         .hit()
-        .cursor(Cursor::Crosshair);
-
-    if let Some(screenshot) = &state.screenshot {
-        root = root.child(
+        .cursor(Cursor::Crosshair)
+        .child(
             el()
                 .absolute(0.0, 0.0)
                 .size(width, height)
                 .pixels(screenshot),
         );
-    }
 
     let Some(selection) = state.selection.and_then(|rect| rect.intersect(monitor.bounds())) else {
         return add_dim(root, 0.0, 0.0, width, height);

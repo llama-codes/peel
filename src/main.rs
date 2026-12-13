@@ -108,7 +108,8 @@ impl CaptureController {
             monitor.height as u32,
             capture.rgba.clone(),
         );
-        overlay.handle.update(move |state, _| {
+        overlay.handle.update(move |state, tx| {
+            tx.settle();
             state.screenshot = Some(pixels);
             state.selection = None;
             state.cursor = cursor;
@@ -175,7 +176,9 @@ impl CaptureController {
 
         if redraw {
             if let (Some(selection), Some(cursor)) = (selection, display_cursor) {
-                overlay.handle.update(move |state, _| {
+                overlay.handle.update(move |state, tx| {
+                    // These are external pointer samples, so Rune cannot infer a drag.
+                    tx.instant();
                     state.cursor = cursor;
                     state.selection = Some(selection);
                 });
@@ -245,7 +248,8 @@ impl CaptureController {
     fn hide_and_release_frame(&self, overlay_index: usize) {
         let overlay = &self.overlays[overlay_index];
         overlay.handle.hide();
-        overlay.handle.update(|state, _| {
+        overlay.handle.update(|state, tx| {
+            tx.settle();
             state.screenshot = None;
             state.selection = None;
         });
@@ -274,6 +278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let options = OverlayOptions {
             display: DisplayTarget::Native(NativeDisplayId::Windows(monitor.handle)),
             placement: Some(OverlayPlacement::FullScreen),
+            prewarm: true,
             input: OverlayInput::All,
             keys: KeyPolicy::None,
             exclude_from_capture: true,

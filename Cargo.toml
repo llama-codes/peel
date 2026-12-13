@@ -3,6 +3,10 @@ name = "peel"
 version = "0.1.0"
 edition = "2024"
 
+# Keep full-screen pixel conversion fast in local builds without optimizing Rune.
+[profile.dev.package.peel]
+opt-level = 2
+
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "6336681860a202ef8e61db622e7651e62c1208c2", default-features = false, features = ["embedded-fonts"] }
 windows-sys = { version = "0.61.2", features = [
