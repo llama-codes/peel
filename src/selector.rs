@@ -1,6 +1,7 @@
 use rune::{Color, Cursor, Cx, El, Pixels, el, text};
 
 use crate::native::{Monitor, Point, RectPx};
+use crate::magic;
 
 #[derive(Clone)]
 pub struct SelectorState {
@@ -8,6 +9,9 @@ pub struct SelectorState {
     pub screenshot: Option<Pixels>,
     pub selection: Option<RectPx>,
     pub cursor: Point,
+    pub drag_start: Option<Point>,
+    pub charge_enabled: bool,
+    pub charge_elapsed: f32,
 }
 
 pub fn view(state: &SelectorState, _cx: &mut Cx<SelectorState>) -> El {
@@ -40,6 +44,20 @@ pub fn view(state: &SelectorState, _cx: &mut Cx<SelectorState>) -> El {
     root = add_dim(root, local_right, 0.0, width - local_right, height);
     root = add_dim(root, local_left, local_bottom, local_right - local_left, height - local_bottom);
 
+    if state.charge_enabled {
+        if let Some(start) = state.drag_start {
+            let active_corner = usize::from(state.cursor.x >= start.x)
+                | (usize::from(state.cursor.y >= start.y) << 1);
+            root = root.child(magic::charge_view(
+                (width, height),
+                (local_left, local_top),
+                (local_right - local_left, local_bottom - local_top),
+                active_corner,
+                state.charge_elapsed,
+            ));
+        }
+    }
+
     let accent = Color { r: 0.73, g: 0.66, b: 1.0, a: 1.0 };
     let stroke_x = (1.0 / scale_x).max(0.7);
     let stroke_y = (1.0 / scale_y).max(0.7);
@@ -57,7 +75,13 @@ pub fn view(state: &SelectorState, _cx: &mut Cx<SelectorState>) -> El {
     );
     if cursor_x >= 0.0 && cursor_y >= 0.0 && cursor_x < width && cursor_y < height {
         let label = format!("{} × {} px", selection.width(), selection.height());
-        let label_x = (cursor_x + 14.0).min((width - 130.0).max(8.0));
+        // Prefer the outside of the moving edge, keeping room for the corner star.
+        let gap = if state.charge_enabled { 54.0 } else { 14.0 };
+        let left = cursor_x - gap - 112.0;
+        let right = cursor_x + gap;
+        let prefer_left = state.drag_start.is_some_and(|start| state.cursor.x < start.x);
+        let use_left = left >= 8.0 && (prefer_left || right + 120.0 > width);
+        let label_x = (if use_left { left } else { right }).min((width - 120.0).max(8.0));
         let label_y = (cursor_y + 14.0).min((height - 42.0).max(8.0));
         root = root.child(
             el()

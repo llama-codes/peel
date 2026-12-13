@@ -15,6 +15,7 @@ mod magic;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rune::{
     App, AppHandle, AppSpec, Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayInput,
@@ -41,10 +42,13 @@ struct CutoutOverlay {
 struct SelectionSession {
     capture: DesktopCapture,
     overlay_index: usize,
+    reduced_motion: bool,
     last_left_down: bool,
     last_cursor: Point,
     start: Option<Point>,
     selection: Option<RectPx>,
+    charge_started: Option<Instant>,
+    last_charge_frame: Instant,
 }
 
 struct CaptureController {
@@ -108,6 +112,7 @@ impl CaptureController {
                 return;
             }
         };
+        let reduced_motion = native::reduced_motion();
 
         let pixels = Pixels::from_rgba(
             monitor.width as u32,
@@ -119,15 +124,21 @@ impl CaptureController {
             state.screenshot = Some(pixels);
             state.selection = None;
             state.cursor = cursor;
+            state.drag_start = None;
+            state.charge_enabled = !reduced_motion;
+            state.charge_elapsed = 0.0;
         });
 
         *active = Some(SelectionSession {
             capture,
             overlay_index,
+            reduced_motion,
             last_left_down: native::left_button_down(),
             last_cursor: cursor,
             start: None,
             selection: None,
+            charge_started: None,
+            last_charge_frame: Instant::now(),
         });
         self.capture_active.store(true, Ordering::Release);
         overlay.handle.show();
@@ -162,17 +173,29 @@ impl CaptureController {
         if input.left_down && !session.last_left_down && bounds.contains(cursor) {
             session.start = Some(cursor);
             session.selection = Some(RectPx::from_points(cursor, cursor));
+            session.charge_started = Some(Instant::now());
         } else if let Some(start) = session.start {
             let clamped = clamp_point(bounds, cursor);
             session.selection = Some(RectPx::from_points(start, clamped));
         }
 
         let selection = session.selection;
+        let drag_start = session.start;
+        let charge_elapsed = session.charge_started.map_or(0.0, |started| started.elapsed().as_secs_f32());
+        let reduced_motion = session.reduced_motion;
         let display_cursor = session.start.map(|_| clamp_point(bounds, cursor));
+        let now = Instant::now();
+        let charge_frame_due = !reduced_motion
+            && input.left_down
+            && session.start.is_some()
+            && now.duration_since(session.last_charge_frame) >= Duration::from_millis(33);
         let redraw = match (selection, display_cursor) {
             (Some(selection), Some(cursor)) => {
-                let changed = Some(selection) != previous_selection || cursor != session.last_cursor;
+                let changed = Some(selection) != previous_selection || cursor != session.last_cursor || charge_frame_due;
                 session.last_cursor = cursor;
+                if charge_frame_due {
+                    session.last_charge_frame = now;
+                }
                 changed
             }
             _ => false,
@@ -187,6 +210,8 @@ impl CaptureController {
                     tx.instant();
                     state.cursor = cursor;
                     state.selection = Some(selection);
+                    state.drag_start = drag_start;
+                    state.charge_elapsed = charge_elapsed;
                 });
             }
         }
@@ -212,7 +237,7 @@ impl CaptureController {
             let controller = Arc::clone(self);
             overlay.handle.after_hidden(move |_, _| {
                 if let Some((selection, (width, height, pixels))) = completed_crop {
-                    controller.show_cutout(overlay_index, selection, cursor, width, height, pixels);
+                    controller.show_cutout(overlay_index, selection, cursor, width, height, pixels, reduced_motion);
                 }
                 let mut active = lock(&controller.active);
                 if active.as_ref().is_some_and(|session| session.overlay_index == overlay_index) {
@@ -236,9 +261,9 @@ impl CaptureController {
         }
     }
 
-    fn show_cutout(&self, overlay_index: usize, selection: RectPx, release_point: Point, width: u32, height: u32, rgba: Vec<u8>) {
+    fn show_cutout(&self, overlay_index: usize, selection: RectPx, release_point: Point, width: u32, height: u32, rgba: Vec<u8>, reduced_motion: bool) {
         let cutout = &self.cutouts[overlay_index];
-        let Some(layout) = CutoutLayout::new(cutout.monitor, selection, release_point, native::reduced_motion()) else { return };
+        let Some(layout) = CutoutLayout::new(cutout.monitor, selection, release_point, reduced_motion) else { return };
 
         self.hide_cutouts();
         *lock(&cutout.dismiss_handle) = Some(cutout.handle.clone());
@@ -259,6 +284,8 @@ impl CaptureController {
             tx.settle();
             state.screenshot = None;
             state.selection = None;
+            state.drag_start = None;
+            state.charge_enabled = false;
         });
     }
 
@@ -302,6 +329,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 screenshot: None,
                 selection: None,
                 cursor: Point { x: monitor.left, y: monitor.top },
+                drag_start: None,
+                charge_enabled: false,
+                charge_elapsed: 0.0,
             },
         );
         overlays.push(MonitorOverlay { monitor, handle });

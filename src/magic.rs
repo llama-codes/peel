@@ -115,6 +115,85 @@ static STAR_SHAPES: LazyLock<[Shape; 4]> = LazyLock::new(|| {
     })
 });
 
+const COMET_MARGIN: f32 = 26.0;
+const COMET_TRAVEL: f32 = 0.7;
+
+/// Play the release routes backwards so each color retraces its path on mouse-up.
+pub(crate) fn charge_view(
+    frame_size: (f32, f32),
+    image_origin: (f32, f32),
+    image_size: (f32, f32),
+    active_corner: usize,
+    elapsed: f32,
+) -> El {
+    let phase = elapsed.rem_euclid(COMET_TRAVEL + 0.16);
+    let progress = phase / COMET_TRAVEL;
+    let path_length = image_size.0 + image_size.1 + 4.0 * COMET_MARGIN;
+    let mut charge = el().size(frame_size.0, frame_size.1);
+    for clockwise in [true, false] {
+        let color_index = if clockwise { 1 } else { 2 };
+        // Only draw the currently visible part of the release's 24-step trail.
+        for tail in (0..=5).rev() {
+            let sample = progress - tail as f32 / 24.0;
+            if !(0.0..=1.0).contains(&sample) {
+                continue;
+            }
+            let ((x, y), angle) = comet_pose(image_origin, image_size, active_corner, clockwise, 1.0 - sample);
+            let fade = 1.0 - tail as f32 / 6.0;
+            let size = if tail == 0 { 28.0 } else { 16.0 - tail as f32 * 1.8 };
+            let width = path_length / 24.0 + 2.0;
+            charge = charge.child(
+                el().absolute(x - width * 0.5, y - 2.0)
+                    .size(width, 4.0).radius(2.0).rotate(angle)
+                    .opacity(fade)
+                    .fill(COLORS[color_index])
+                    .box_shadow(glow(RIMS[color_index].alpha(0.9), 7.0)),
+            );
+            charge = charge.child(
+                el().absolute(x - size * 0.5, y - size * 0.5)
+                    .size(size, size)
+                    .opacity(fade)
+                    .box_shadow(glow(RIMS[color_index].alpha(fade), size * 0.7))
+                    .child(canvas(STAR_SHAPES[color_index].clone()).size(size, size)),
+            );
+        }
+    }
+    if phase >= COMET_TRAVEL {
+        let (glint, _) = comet_pose(image_origin, image_size, active_corner, true, 0.0);
+        let pulse = 1.0 - ((phase - COMET_TRAVEL) / 0.08 - 1.0).abs();
+        let size = 28.0 + 12.0 * pulse;
+        charge = charge.child(
+            el().absolute(glint.0 - size * 0.5, glint.1 - size * 0.5).size(size, size)
+                .opacity((2.0 - (phase - COMET_TRAVEL) / 0.08).clamp(0.0, 1.0))
+                .box_shadow(glow(COLORS[3].alpha(0.8), 18.0))
+                .child(canvas(STAR_SHAPES[3].clone()).size(size, size)),
+        );
+    }
+    charge
+}
+
+fn comet_pose(
+    image_origin: (f32, f32),
+    image_size: (f32, f32),
+    start_corner: usize,
+    clockwise: bool,
+    progress: f32,
+) -> ((f32, f32), f32) {
+    let (x, y) = (image_origin.0 - COMET_MARGIN, image_origin.1 - COMET_MARGIN);
+    let (w, h) = (image_size.0 + COMET_MARGIN * 2.0, image_size.1 + COMET_MARGIN * 2.0);
+    let corners = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)];
+    let start = corners[start_corner.min(3)];
+    let bend = corners[next_corner(start_corner.min(3), clockwise)];
+    let end = corners[start_corner.min(3) ^ 3];
+    let first_length = if start.1 == bend.1 { w } else { h };
+    let distance = (w + h) * progress.clamp(0.0, 1.0);
+    if distance <= first_length {
+        edge_pose(start, bend, distance / first_length.max(1.0))
+    } else {
+        edge_pose(bend, end, (distance - first_length) / ((w + h) - first_length).max(1.0))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Particle {
     x: f32,
@@ -238,36 +317,22 @@ pub(crate) fn view(
     // A bounded set of short-lived points reads as one comet head with a tapered,
     // fading trail. Equal time and distance steps keep both routes moving evenly.
     let start_corner = release_corner.min(3);
-    const COMET_MARGIN: f32 = 26.0;
-    let route_x = x - COMET_MARGIN;
-    let route_y = y - COMET_MARGIN;
+    let corners = [
+        (x - COMET_MARGIN, y - COMET_MARGIN),
+        (x + w + COMET_MARGIN, y - COMET_MARGIN),
+        (x - COMET_MARGIN, y + h + COMET_MARGIN),
+        (x + w + COMET_MARGIN, y + h + COMET_MARGIN),
+    ];
     let route_w = w + COMET_MARGIN * 2.0;
     let route_h = h + COMET_MARGIN * 2.0;
-    let corners = [
-        (route_x, route_y),
-        (route_x + route_w, route_y),
-        (route_x, route_y + route_h),
-        (route_x + route_w, route_y + route_h),
-    ];
     let perimeter = route_w + route_h;
     if perimeter > 0.0 {
         const SAMPLES: usize = 25;
         for (route, clockwise) in [true, false].into_iter().enumerate() {
-            let first_corner = next_corner(start_corner, clockwise);
-            let far_corner = start_corner ^ 3;
-            let first = corners[start_corner];
-            let bend = corners[first_corner];
-            let far = corners[far_corner];
-            let first_length = if first.1 == bend.1 { route_w } else { route_h };
             let color_index = if clockwise { 1 } else { 2 };
             for sample in 0..SAMPLES {
                 let progress = sample as f32 / (SAMPLES - 1) as f32;
-                let distance = perimeter * progress;
-                let (position, angle) = if distance <= first_length {
-                    edge_pose(first, bend, distance / first_length.max(1.0))
-                } else {
-                    edge_pose(bend, far, (distance - first_length) / (perimeter - first_length).max(1.0))
-                };
+                let (position, angle) = comet_pose(image_origin, image_size, start_corner, clockwise, progress);
                 let size = 20.0 + progress * 8.0;
                 let delay = 0.15 + progress as f64 * 0.7;
                 let streak_width = perimeter / (SAMPLES - 1) as f32 + 2.0;
