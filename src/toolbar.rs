@@ -3,7 +3,7 @@ use rune::{Beat, Color, Cursor, El, Sequence, Shadow, el};
 use crate::cutout::{CutoutState, Feedback};
 use crate::icons::{self, Icon};
 
-pub const WIDTH: f32 = 144.0;
+pub const WIDTH: f32 = 192.0;
 pub const HEIGHT: f32 = 48.0;
 const BUTTON_SIZE: f32 = 40.0;
 
@@ -90,7 +90,20 @@ pub fn view(state: &CutoutState, origin: (f32, f32), scale: f32) -> El {
     } else if state.feedback == Some(Feedback::SaveFailed) {
         save = save.child(feedback_mark(false, state.feedback_generation, scale));
     }
-    dock.child(save)
+    dock = dock.child(save);
+
+    let annotate_fill = if state.annotate.open { EDIT } else { Color::TRANSPARENT };
+    let annotate = button(
+        "peel-toolbar-annotate",
+        "Annotate",
+        "Add an overall note",
+        Icon::Annotate,
+        148.0 * scale,
+        annotate_fill,
+        scale,
+        CutoutState::toggle_annotating,
+    );
+    dock.child(annotate)
 }
 
 fn button(
@@ -103,7 +116,7 @@ fn button(
     scale: f32,
     action: fn(&mut CutoutState),
 ) -> El {
-    let icon_color = if matches!(icon, Icon::Wand) {
+    let icon_color = if matches!(icon, Icon::Wand | Icon::Annotate) {
         Color { r: 0.86, g: 0.78, b: 1.0, a: 1.0 }
     } else {
         ICON

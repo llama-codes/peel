@@ -1,3 +1,6 @@
+use crate::annotate::Pin;
+use crate::annotation_render::{self, RenderedPixels};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Background {
     Original,
@@ -38,10 +41,18 @@ impl Default for Settings {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImageRect {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 pub(crate) struct ComposedPixels {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+    pub preview: RenderedPixels,
+    pub export: Option<RenderedPixels>,
+    pub source_rect: ImageRect,
 }
 
 const MAX_SIDE: u64 = 16_384;
@@ -52,6 +63,8 @@ pub(crate) fn compose(
     source_height: u32,
     source: &[u8],
     settings: Settings,
+    overall_note: &str,
+    pins: &[Pin],
 ) -> Result<ComposedPixels, String> {
     let source_bytes = (source_width as usize)
         .checked_mul(source_height as usize)
@@ -59,14 +72,6 @@ pub(crate) fn compose(
         .ok_or_else(|| "Screenshot dimensions are too large".to_owned())?;
     if source_width == 0 || source_height == 0 || source.len() != source_bytes {
         return Err("Screenshot pixels do not match their dimensions".into());
-    }
-
-    if settings == Settings::default() {
-        return Ok(ComposedPixels {
-            width: source_width,
-            height: source_height,
-            rgba: source.to_vec(),
-        });
     }
 
     let full_dims = canvas_dimensions(
@@ -84,13 +89,42 @@ pub(crate) fn compose(
             .min((MAX_PIXELS as f64 / full_pixels as f64).sqrt())
             .min(1.0);
     }
-
-    let image_width = ((source_width as f64 * scale).round() as u64).max(1);
-    let image_height = ((source_height as f64 * scale).round() as u64).max(1);
-    let padding = (settings.padding as f64 * scale).round() as u64;
-    let shadow = (settings.shadow as f64 * scale).round() as u64;
-    let extent = shadow_extent(shadow);
-    let (width, height) = canvas_dimensions(image_width, image_height, padding, extent, settings.aspect)?;
+    let has_annotations = !overall_note.trim().is_empty() || !pins.is_empty();
+    let notes = if has_annotations {
+        let mut selected = None;
+        for _ in 0..24 {
+            let geometry = geometry_for_scale(source_width, source_height, settings, scale)?;
+            let notes = annotation_render::measure_notes(geometry.width as u32, overall_note, pins)?;
+            let combined_height = geometry.height.checked_add(notes.height as u64).ok_or("Composition is too large")?;
+            let pixels = geometry.width.checked_mul(combined_height).ok_or("Composition is too large")?;
+            if geometry.width <= MAX_SIDE && combined_height <= MAX_SIDE && pixels <= MAX_PIXELS {
+                selected = Some((geometry, notes));
+                break;
+            }
+            let reduction = (MAX_SIDE as f64 / geometry.width as f64)
+                .min(MAX_SIDE as f64 / combined_height as f64)
+                .min((MAX_PIXELS as f64 / pixels as f64).sqrt())
+                .min(1.0);
+            if reduction >= 1.0 || reduction <= 0.0 {
+                break;
+            }
+            scale *= reduction * 0.995;
+        }
+        Some(selected.ok_or_else(|| "The annotated composition is too large to render safely".to_owned())?)
+    } else {
+        None
+    };
+    let geometry = if let Some((geometry, _)) = &notes {
+        *geometry
+    } else {
+        geometry_for_scale(source_width, source_height, settings, scale)?
+    };
+    let width = geometry.width;
+    let height = geometry.height;
+    let image_width = geometry.image_width;
+    let image_height = geometry.image_height;
+    let image_left = geometry.image_left;
+    let image_top = geometry.image_top;
     let pixel_count = width.checked_mul(height).ok_or("Composition is too large")?;
     if width > MAX_SIDE || height > MAX_SIDE || pixel_count > MAX_PIXELS {
         return Err("The composition is too large to render safely".into());
@@ -102,11 +136,11 @@ pub(crate) fn compose(
         .map_err(|_| "Not enough memory to render this composition")?;
     rgba.resize(byte_count, 0);
 
-    let image_left = (width - image_width) / 2;
-    let image_top = (height - image_height) / 2;
-    let corner_radius = (settings.corners as f64 * scale)
+    let corner_radius = (settings.corners as f64 * geometry.scale)
         .round()
         .min(image_width.min(image_height) as f64 * 0.5);
+    let shadow = (settings.shadow as f64 * geometry.scale).round() as u64;
+    let extent = shadow_extent(shadow);
     let sigma = shadow as f64;
     let source_step_x = source_width as f64 / image_width as f64;
     let source_step_y = source_height as f64 / image_height as f64;
@@ -116,7 +150,7 @@ pub(crate) fn compose(
         for x in 0..width {
             // A native-size opaque capture hides the background across its interior.
             let offset = ((y * width + x) * 4) as usize;
-            if scale == 1.0 && x >= image_left && y >= image_top {
+            if geometry.scale == 1.0 && x >= image_left && y >= image_top {
                 let ix = x - image_left;
                 let iy = y - image_top;
                 let r = corner_radius.ceil() as u64;
@@ -171,10 +205,60 @@ pub(crate) fn compose(
         }
     }
 
-    Ok(ComposedPixels {
-        width: width as u32,
-        height: height as u32,
-        rgba,
+    let source_rect = ImageRect {
+        left: image_left as f64,
+        top: image_top as f64,
+        width: image_width as f64,
+        height: image_height as f64,
+    };
+    let annotation_rect = (source_rect.left, source_rect.top, source_rect.width, source_rect.height);
+    let export = if let Some((_, notes)) = &notes {
+        Some(annotation_render::render(
+            width as u32,
+            height as u32,
+            &rgba,
+            source_width,
+            source_height,
+            annotation_rect,
+            pins,
+            Some(notes),
+        )?)
+    } else {
+        None
+    };
+    let preview = RenderedPixels { width: width as u32, height: height as u32, rgba };
+    Ok(ComposedPixels { preview, export, source_rect })
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    width: u64,
+    height: u64,
+    image_width: u64,
+    image_height: u64,
+    image_left: u64,
+    image_top: u64,
+    scale: f64,
+}
+
+fn geometry_for_scale(source_width: u32, source_height: u32, settings: Settings, scale: f64) -> Result<Geometry, String> {
+    let image_width = ((source_width as f64 * scale).round() as u64).max(1);
+    let image_height = ((source_height as f64 * scale).round() as u64).max(1);
+    let padding = (settings.padding as f64 * scale).round() as u64;
+    let shadow = (settings.shadow as f64 * scale).round() as u64;
+    let (width, height) = if settings == Settings::default() {
+        (image_width, image_height)
+    } else {
+        canvas_dimensions(image_width, image_height, padding, shadow_extent(shadow), settings.aspect)?
+    };
+    Ok(Geometry {
+        width,
+        height,
+        image_width,
+        image_height,
+        image_left: (width - image_width) / 2,
+        image_top: (height - image_height) / 2,
+        scale,
     })
 }
 

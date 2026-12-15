@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BITMAPV5HEADER, BitBlt, CAPTUREBLT,
-    CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject,
     EnumDisplayMonitors, GetDIBits, GetMonitorInfoW, GetDC, HDC, HMONITOR, LCS_GM_IMAGES,
-    MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
+    HBRUSH, HFONT, HGDIOBJ, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS,
 };
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows_sys::Win32::System::Memory::{
@@ -25,17 +27,22 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
-    VK_ESCAPE, VK_LBUTTON,
+    GetAsyncKeyState, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, SetFocus,
+    UnregisterHotKey, VK_ESCAPE, VK_LBUTTON, VK_RETURN,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetSaveFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_NOCHANGEDIR,
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowRect, MSG,
-    PeekMessageW, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
-    TranslateMessage, WM_HOTKEY, WindowFromPoint, HWND_MESSAGE,
+    CallWindowProcW, CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, MSG, PeekMessageW, PM_REMOVE, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    TranslateMessage, WNDPROC,
+    WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_NCDESTROY, WindowFromPoint,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HWND_MESSAGE, HWND_TOPMOST, SWP_SHOWWINDOW,
+    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_sys::core::BOOL;
 
@@ -54,6 +61,10 @@ pub struct RectPx {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+pub struct NoteEditor {
+    hwnd: isize,
 }
 
 impl RectPx {
@@ -578,6 +589,334 @@ pub fn save_png_path() -> Result<Option<PathBuf>, String> {
         return Err("Choose a filename with the .png extension".into());
     }
     Ok(Some(path))
+}
+
+type NoteCommit = Arc<dyn Fn(String) + Send + Sync>;
+type NoteCancel = Arc<dyn Fn() + Send + Sync>;
+
+struct NoteEditorData {
+    host_proc: isize,
+    edit_proc: isize,
+    host_hwnd: isize,
+    edit_hwnd: isize,
+    previous_foreground: isize,
+    on_commit: NoteCommit,
+    on_cancel: NoteCancel,
+    brush: HBRUSH,
+    font: HFONT,
+    closing: bool,
+}
+
+pub fn open_note_editor(
+    rect: RectPx,
+    initial_text: String,
+    font_scale: f32,
+    scale_x: f32,
+    scale_y: f32,
+    on_commit: impl Fn(String) + Send + Sync + 'static,
+    on_cancel: impl Fn() + Send + Sync + 'static,
+) -> Result<NoteEditor, String> {
+    let owner = window_under_cursor();
+    if owner.is_null() {
+        return Err("Could not find the cutout window to own the note editor".into());
+    }
+
+    let previous_foreground = unsafe { GetForegroundWindow() };
+    const STATIC_CLASS: [u16; 7] = [83, 84, 65, 84, 73, 67, 0];
+    const EDIT_CLASS: [u16; 5] = [69, 68, 73, 84, 0];
+    const WM_SETFONT: u32 = 0x0030;
+    const EM_SETMARGINS: u32 = 0x00D3;
+    const EM_SETSEL: u32 = 0x00B1;
+    let host = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            STATIC_CLASS.as_ptr(),
+            [0u16].as_ptr(),
+            WS_POPUP,
+            rect.left,
+            rect.top,
+            rect.width().max(1),
+            rect.height().max(1),
+            owner,
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    if host.is_null() {
+        return Err(last_error("CreateWindowExW note editor host"));
+    }
+
+    let brush = unsafe { CreateSolidBrush(colorref(19, 16, 29)) };
+    let font_height = ((12.0 * font_scale * scale_y).round() as i32).max(1);
+    let font = create_note_font(font_height);
+    if brush.is_null() || font.is_null() {
+        unsafe {
+            if !brush.is_null() { DeleteObject(brush as HGDIOBJ); }
+            if !font.is_null() { DeleteObject(font as HGDIOBJ); }
+            DestroyWindow(host);
+        }
+        return Err("Could not create the note editor colors or font".into());
+    }
+
+    let data = Box::new(NoteEditorData {
+        host_proc: 0,
+        edit_proc: 0,
+        host_hwnd: host as isize,
+        edit_hwnd: 0,
+        previous_foreground: previous_foreground as isize,
+        on_commit: Arc::new(on_commit),
+        on_cancel: Arc::new(on_cancel),
+        brush,
+        font,
+        closing: false,
+    });
+    let data_ptr = Box::into_raw(data);
+    unsafe {
+        SetWindowLongPtrW(host, GWLP_USERDATA, data_ptr as isize);
+    }
+    let host_proc = unsafe {
+        SetWindowLongPtrW(
+            host,
+            GWLP_WNDPROC,
+            note_editor_host_proc as *const () as usize as isize,
+        )
+    };
+    if host_proc == 0 {
+        unsafe {
+            SetWindowLongPtrW(host, GWLP_USERDATA, 0);
+            drop(Box::from_raw(data_ptr));
+            DeleteObject(brush as HGDIOBJ);
+            DeleteObject(font as HGDIOBJ);
+            DestroyWindow(host);
+        }
+        return Err(last_error("SetWindowLongPtrW note editor"));
+    }
+    unsafe { (*data_ptr).host_proc = host_proc; }
+
+    let window_text: Vec<u16> = initial_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let edit = unsafe {
+        CreateWindowExW(
+            0,
+            EDIT_CLASS.as_ptr(),
+            window_text.as_ptr(),
+            (WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32) as _,
+            0,
+            0,
+            rect.width().max(1),
+            rect.height().max(1),
+            host,
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    if edit.is_null() {
+        unsafe { DestroyWindow(host); }
+        return Err(last_error("CreateWindowExW note editor"));
+    }
+    unsafe {
+        (*data_ptr).edit_hwnd = edit as isize;
+        SetWindowLongPtrW(edit, GWLP_USERDATA, data_ptr as isize);
+    }
+    let edit_proc = unsafe {
+        SetWindowLongPtrW(
+            edit,
+            GWLP_WNDPROC,
+            note_editor_edit_proc as *const () as usize as isize,
+        )
+    };
+    if edit_proc == 0 {
+        unsafe {
+            SetWindowLongPtrW(edit, GWLP_USERDATA, 0);
+            DestroyWindow(host);
+        }
+        return Err(last_error("SetWindowLongPtrW note editor edit"));
+    }
+    unsafe { (*data_ptr).edit_proc = edit_proc; }
+
+    if unsafe {
+        SetWindowPos(
+            host,
+            HWND_TOPMOST,
+            rect.left,
+            rect.top,
+            rect.width().max(1),
+            rect.height().max(1),
+            SWP_SHOWWINDOW,
+        )
+    } == 0
+    {
+        unsafe { DestroyWindow(host); }
+        return Err(last_error("SetWindowPos note editor"));
+    }
+    if unsafe { SetForegroundWindow(host) } == 0 {
+        unsafe { DestroyWindow(host); }
+        return Err("Windows did not grant keyboard focus to the note editor".into());
+    }
+
+    unsafe {
+        SendMessageW(edit, WM_SETFONT, font as usize, 1);
+        let margin = ((8.0 * font_scale * scale_x).round() as i32).max(1);
+        let margins = (margin as u32 | ((margin as u32) << 16)) as isize;
+        SendMessageW(edit, EM_SETMARGINS, 0x0003, margins);
+        SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    }
+    Ok(NoteEditor { hwnd: host as isize })
+}
+
+pub fn close_note_editor(editor: NoteEditor) {
+    let hwnd = editor.hwnd as HWND;
+    if !hwnd.is_null() {
+        unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0); }
+    }
+}
+
+unsafe extern "system" fn note_editor_host_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    const WM_CTLCOLOREDIT: u32 = 0x0133;
+    let data_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NoteEditorData };
+    if data_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+
+    match message {
+        WM_CTLCOLOREDIT => {
+            let hdc = wparam as HDC;
+            unsafe {
+                SetTextColor(hdc, colorref(240, 238, 249));
+                SetBkColor(hdc, colorref(19, 16, 29));
+                SetBkMode(hdc, 2);
+            }
+            unsafe { (*data_ptr).brush as isize }
+        }
+        WM_CLOSE => {
+            unsafe { finish_note_editor(data_ptr, false, true); }
+            0
+        }
+        WM_NCDESTROY => {
+            let original_proc = unsafe { (*data_ptr).host_proc };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, original_proc);
+                let result = call_original_proc(original_proc, hwnd, message, wparam, lparam);
+                DeleteObject((*data_ptr).brush as HGDIOBJ);
+                DeleteObject((*data_ptr).font as HGDIOBJ);
+                drop(Box::from_raw(data_ptr));
+                result
+            }
+        }
+        _ => {
+            let original_proc = unsafe { (*data_ptr).host_proc };
+            unsafe { call_original_proc(original_proc, hwnd, message, wparam, lparam) }
+        }
+    }
+}
+
+unsafe extern "system" fn note_editor_edit_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let data_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NoteEditorData };
+    if data_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+
+    match message {
+        WM_KEYDOWN if wparam == VK_RETURN as usize => {
+            unsafe { finish_note_editor(data_ptr, true, true); }
+            0
+        }
+        WM_KEYDOWN if wparam == VK_ESCAPE as usize => {
+            unsafe { finish_note_editor(data_ptr, false, true); }
+            0
+        }
+        WM_KILLFOCUS if !unsafe { (*data_ptr).closing } => {
+            unsafe { finish_note_editor(data_ptr, false, false); }
+            0
+        }
+        WM_NCDESTROY => {
+            let original_proc = unsafe { (*data_ptr).edit_proc };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, original_proc);
+                call_original_proc(original_proc, hwnd, message, wparam, lparam)
+            }
+        }
+        _ => {
+            let original_proc = unsafe { (*data_ptr).edit_proc };
+            unsafe { call_original_proc(original_proc, hwnd, message, wparam, lparam) }
+        }
+    }
+}
+
+unsafe fn finish_note_editor(data_ptr: *mut NoteEditorData, commit: bool, restore_focus: bool) {
+    let data = unsafe { &mut *data_ptr };
+    if data.closing {
+        return;
+    }
+    data.closing = true;
+    let previous_foreground = data.previous_foreground as HWND;
+    if commit {
+        let edit = data.edit_hwnd as HWND;
+        let length = unsafe { GetWindowTextLengthW(edit) }.max(0) as usize;
+        let mut text = vec![0u16; length.saturating_add(1)];
+        let written = unsafe { GetWindowTextW(edit, text.as_mut_ptr(), text.len() as i32) }.max(0) as usize;
+        (Arc::clone(&data.on_commit))(String::from_utf16_lossy(&text[..written.min(text.len())]));
+    } else {
+        (Arc::clone(&data.on_cancel))();
+    }
+    unsafe { DestroyWindow(data.host_hwnd as HWND); }
+    if restore_focus && !previous_foreground.is_null() {
+        unsafe { SetForegroundWindow(previous_foreground); }
+    }
+}
+
+fn create_note_font(height: i32) -> HFONT {
+    const SEGOE_UI: [u16; 9] = [83, 101, 103, 111, 101, 32, 85, 73, 0];
+    unsafe {
+        CreateFontW(
+            -height.max(1),
+            0,
+            0,
+            0,
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            ANTIALIASED_QUALITY as u32,
+            (DEFAULT_PITCH | FF_DONTCARE) as u32,
+            SEGOE_UI.as_ptr(),
+        )
+    }
+}
+
+const fn colorref(red: u8, green: u8, blue: u8) -> u32 {
+    red as u32 | ((green as u32) << 8) | ((blue as u32) << 16)
+}
+
+unsafe fn call_original_proc(
+    original_proc: isize,
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if original_proc == 0 {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let procedure = unsafe { std::mem::transmute::<isize, WNDPROC>(original_proc) };
+    unsafe { CallWindowProcW(procedure, hwnd, message, wparam, lparam) }
 }
 
 fn window_under_cursor() -> HWND {

@@ -5,6 +5,8 @@ compile_error!("Peel currently supports Windows only");
 
 mod native;
 mod selector;
+mod annotate;
+mod annotation_render;
 mod cutout;
 mod toolbar;
 mod export;
@@ -36,6 +38,7 @@ struct CutoutOverlay {
     monitor: Monitor,
     handle: rune::OverlayHandle<CutoutState>,
     dismiss_handle: Arc<Mutex<Option<rune::OverlayHandle<CutoutState>>>>,
+    note_editor: Arc<Mutex<Option<native::NoteEditor>>>,
     visible: Arc<AtomicBool>,
 }
 
@@ -67,6 +70,8 @@ impl CaptureController {
             return;
         }
         drop(active);
+
+        self.close_note_editors();
 
         if let Some(cutout) = self
             .cutouts
@@ -250,6 +255,7 @@ impl CaptureController {
 
     fn hide_cutouts(&self) {
         for cutout in &self.cutouts {
+            close_note_editor(&cutout.note_editor);
             if cutout.visible.load(Ordering::Acquire) {
                 let visible = Arc::clone(&cutout.visible);
                 cutout.handle.after_hidden(move |_, _| visible.store(false, Ordering::Release));
@@ -258,6 +264,12 @@ impl CaptureController {
             cutout.handle.set_input(OverlayInput::None);
             cutout.handle.hide();
             cutout.handle.update(|state, _| state.clear());
+        }
+    }
+
+    fn close_note_editors(&self) {
+        for cutout in &self.cutouts {
+            close_note_editor(&cutout.note_editor);
         }
     }
 
@@ -337,6 +349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         overlays.push(MonitorOverlay { monitor, handle });
 
         let dismiss_handle = Arc::new(Mutex::new(None));
+        let note_editor = Arc::new(Mutex::new(None));
         let visible = Arc::new(AtomicBool::new(false));
         let cutout_options = OverlayOptions {
             display: DisplayTarget::Native(NativeDisplayId::Windows(monitor.handle)),
@@ -360,6 +373,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cutout_spec,
             CutoutState::new(
                 Arc::clone(&dismiss_handle),
+                Arc::clone(&note_editor),
                 Arc::clone(&visible),
                 monitor,
                 available_monitors.clone(),
@@ -369,6 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             monitor,
             handle: cutout_handle,
             dismiss_handle,
+            note_editor,
             visible,
         });
     }
@@ -418,6 +433,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn empty_view(_: &(), _: &mut Cx<()>) -> El {
     el()
+}
+
+fn close_note_editor(editor: &Mutex<Option<native::NoteEditor>>) {
+    let editor = lock(editor).take();
+    if let Some(editor) = editor {
+        native::close_note_editor(editor);
+    }
 }
 
 fn tray_icon() -> TrayIcon {

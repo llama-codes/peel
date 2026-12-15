@@ -3,9 +3,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use rune::{
     Beat, Color, Cursor, Cx, DisplayTarget, Easing, El, NativeDisplayId, OverlayHandle,
-    OverlayInput, Pixels, Shadow, ShadowBeat, ShadowSequence, Sequence, Spring, SurfaceFit, el,
+    OverlayInput, Pixels, Shadow, ShadowBeat, ShadowSequence, Sequence, Spring, SurfaceFit,
+    TextStyle, Tx, el, text,
 };
 
+use crate::annotate::{self, State as AnnotateState};
 use crate::composition::{self, AspectRatio, Background, Settings};
 use crate::editor::{self, EditorLayout};
 use crate::native::{Monitor, Point, RectPx};
@@ -60,6 +62,13 @@ const FRAME_RADIUS: f32 = 8.0;
 const IMAGE_INSET: f32 = 1.5;
 const RESULT_MARGIN: f32 = 20.0;
 const MAGIC_PADDING: f32 = 84.0;
+const PIN_BADGE_SIZE: f32 = 34.0;
+
+struct ComposedImage {
+    preview: Pixels,
+    export: Option<Pixels>,
+    source_rect: composition::ImageRect,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Feedback {
@@ -255,11 +264,51 @@ impl CutoutLayout {
             magic_corner: 0,
         })
     }
+
+    fn relocate(mut self, monitor: Monitor, frame_rect: RectPx) -> Self {
+        let (scale_x, scale_y) = monitor.scale();
+        self.monitor = monitor;
+        self.frame_rect = frame_rect;
+        self.frame_size = (frame_rect.width() as f32 / scale_x, frame_rect.height() as f32 / scale_y);
+        self.placement = placement_for(monitor, frame_rect);
+        self
+    }
+
+    fn expand_for_annotation(mut self, panel_height: f32) -> Self {
+        let (scale_x, scale_y) = self.monitor.scale();
+        let original = self.frame_rect;
+        let expanded = clamped_frame(
+            self.monitor,
+            original.left,
+            original.top,
+            original.width(),
+            original.height().saturating_add(points_to_pixels(panel_height, scale_y)),
+        );
+        let shifted_y = (original.top - expanded.top) as f32 / scale_y;
+        self.image_origin.1 += shifted_y;
+        self.image_center.1 += shifted_y;
+        self.toolbar_origin.1 += shifted_y;
+        self.close_origin.1 += shifted_y;
+        self.frame_rect = expanded;
+        self.frame_size = (expanded.width() as f32 / scale_x, expanded.height() as f32 / scale_y);
+        self.placement = placement_for(self.monitor, expanded);
+        self
+    }
+
+    fn translate_frame(self, dx: i32, dy: i32) -> Self {
+        let frame = RectPx {
+            left: self.frame_rect.left.saturating_add(dx),
+            top: self.frame_rect.top.saturating_add(dy),
+            right: self.frame_rect.right.saturating_add(dx),
+            bottom: self.frame_rect.bottom.saturating_add(dy),
+        };
+        self.relocate(self.monitor, frame)
+    }
 }
 
 pub struct CutoutState {
     image: Option<Pixels>,
-    composition: Option<Pixels>,
+    composition: Option<ComposedImage>,
     layout: Option<CutoutLayout>,
     generation: u64,
     pub(crate) editing: bool,
@@ -267,15 +316,20 @@ pub struct CutoutState {
     pub(crate) feedback: Option<Feedback>,
     pub(crate) feedback_generation: u64,
     pub(crate) settings: Settings,
+    pub(crate) annotate: AnnotateState,
     monitor: Monitor,
     monitors: Vec<Monitor>,
     dismiss_handle: Arc<Mutex<Option<OverlayHandle<CutoutState>>>>,
+    note_editor: Arc<Mutex<Option<native::NoteEditor>>>,
     visible: Arc<AtomicBool>,
+    annotate_base_layout: Option<CutoutLayout>,
+    annotate_open_frame: Option<RectPx>,
 }
 
 impl CutoutState {
     pub fn new(
         dismiss_handle: Arc<Mutex<Option<OverlayHandle<CutoutState>>>>,
+        note_editor: Arc<Mutex<Option<native::NoteEditor>>>,
         visible: Arc<AtomicBool>,
         monitor: Monitor,
         monitors: Vec<Monitor>,
@@ -290,10 +344,14 @@ impl CutoutState {
             feedback: None,
             feedback_generation: 0,
             settings: Settings::default(),
+            annotate: AnnotateState::default(),
             monitor,
             monitors,
             dismiss_handle,
+            note_editor,
             visible,
+            annotate_base_layout: None,
+            annotate_open_frame: None,
         }
     }
 
@@ -304,18 +362,25 @@ impl CutoutState {
         self.layout = Some(layout);
         self.monitor = layout.monitor;
         self.settings = Settings::default();
+        self.annotate = AnnotateState::default();
+        self.annotate_base_layout = None;
+        self.annotate_open_frame = None;
         self.editing = false;
         self.toolbar_visible = true;
         self.set_feedback(None);
     }
 
     pub fn clear(&mut self) {
+        self.close_note_editor();
         self.image = None;
         self.composition = None;
         self.layout = None;
         self.editing = false;
         self.toolbar_visible = false;
         self.settings = Settings::default();
+        self.annotate = AnnotateState::default();
+        self.annotate_base_layout = None;
+        self.annotate_open_frame = None;
         self.set_feedback(None);
         self.generation = self.generation.wrapping_add(1);
     }
@@ -323,6 +388,9 @@ impl CutoutState {
     pub(crate) fn begin_editing(&mut self) {
         if self.editing || self.image.is_none() {
             return;
+        }
+        if self.annotate.open {
+            self.close_annotate();
         }
         self.rebuild_composition();
         let Some(old_layout) = self.layout else { return };
@@ -403,13 +471,18 @@ impl CutoutState {
 
     pub(crate) fn reset_original(&mut self) {
         self.settings = Settings::default();
-        self.composition = None;
         self.set_feedback(None);
+        self.rebuild_composition();
     }
 
     pub(crate) fn copy_current(&mut self) {
+        self.close_note_editor();
+        if self.annotate.cancel_editing() {
+            self.rebuild_composition();
+            self.resize_annotation_panel();
+        }
         let result = self
-            .current_image()
+            .export_image()
             .and_then(|image| image.with_rgba(|width, height, rgba| native::write_clipboard_rgba(width, height, rgba)));
         match result.unwrap_or_else(|| Err("Composition pixels are unavailable".into())) {
             Ok(()) => self.set_feedback(Some(Feedback::Copied)),
@@ -421,7 +494,12 @@ impl CutoutState {
     }
 
     pub(crate) fn save_current(&mut self) {
-        let result = self.current_image().map(export::save_png).unwrap_or_else(|| Err("Composition pixels are unavailable".into()));
+        self.close_note_editor();
+        if self.annotate.cancel_editing() {
+            self.rebuild_composition();
+            self.resize_annotation_panel();
+        }
+        let result = self.export_image().map(export::save_png).unwrap_or_else(|| Err("Composition pixels are unavailable".into()));
         match result {
             Ok(true) => self.set_feedback(Some(Feedback::Saved)),
             Ok(false) => self.set_feedback(None),
@@ -438,15 +516,28 @@ impl CutoutState {
     }
 
     fn rebuild_composition(&mut self) {
-        if self.settings == Settings::default() {
+        if self.settings == Settings::default() && !self.annotate.has_annotations() {
             self.composition = None;
             return;
         }
         let Some(image) = self.image.as_ref() else { return };
-        let result = image.with_rgba(|width, height, rgba| composition::compose(width, height, rgba, self.settings));
+        let result = image.with_rgba(|width, height, rgba| {
+            composition::compose(
+                width,
+                height,
+                rgba,
+                self.settings,
+                &self.annotate.overall_note,
+                &self.annotate.pins,
+            )
+        });
         match result {
             Some(Ok(composed)) => {
-                self.composition = Some(Pixels::from_rgba(composed.width, composed.height, composed.rgba));
+                self.composition = Some(ComposedImage {
+                    preview: Pixels::from_rgba(composed.preview.width, composed.preview.height, composed.preview.rgba),
+                    export: composed.export.map(|image| Pixels::from_rgba(image.width, image.height, image.rgba)),
+                    source_rect: composed.source_rect,
+                });
             }
             Some(Err(error)) => {
                 eprintln!("Peel: composition update failed: {error}");
@@ -464,7 +555,46 @@ impl CutoutState {
     }
 
     fn current_image(&self) -> Option<&Pixels> {
-        self.composition.as_ref().or(self.image.as_ref())
+        self.composition.as_ref().map(|composition| &composition.preview).or(self.image.as_ref())
+    }
+
+    fn export_image(&self) -> Option<&Pixels> {
+        if let Some(composition) = &self.composition {
+            Some(composition.export.as_ref().unwrap_or(&composition.preview))
+        } else if self.settings != Settings::default() || self.annotate.has_annotations() {
+            None
+        } else {
+            self.image.as_ref()
+        }
+    }
+
+    fn fitted_screenshot_rect(&self, layout: CutoutLayout) -> Option<(f32, f32, f32, f32)> {
+        let image = self.current_image()?;
+        let (display_width, display_height) = image.size();
+        let image_inset = if layout.image_size.0 >= IMAGE_INSET * 2.0 + 2.0
+            && layout.image_size.1 >= IMAGE_INSET * 2.0 + 2.0
+        {
+            IMAGE_INSET
+        } else {
+            0.0
+        };
+        let inner_width = (layout.image_size.0 - image_inset * 2.0).max(0.1);
+        let inner_height = (layout.image_size.1 - image_inset * 2.0).max(0.1);
+        let aspect = display_width as f32 / display_height.max(1) as f32;
+        let fitted_width = inner_width.min(inner_height * aspect);
+        let fitted_height = (fitted_width / aspect).min(inner_height);
+        let fitted_left = (inner_width - fitted_width) * 0.5;
+        let fitted_top = (inner_height - fitted_height) * 0.5;
+        let source_rect = self.composition.as_ref().map_or(
+            composition::ImageRect { left: 0.0, top: 0.0, width: display_width as f64, height: display_height as f64 },
+            |composition| composition.source_rect,
+        );
+        Some((
+            layout.image_origin.0 + image_inset + fitted_left + source_rect.left as f32 / display_width.max(1) as f32 * fitted_width,
+            layout.image_origin.1 + image_inset + fitted_top + source_rect.top as f32 / display_height.max(1) as f32 * fitted_height,
+            source_rect.width as f32 / display_width.max(1) as f32 * fitted_width,
+            source_rect.height as f32 / display_height.max(1) as f32 * fitted_height,
+        ))
     }
 
     fn current_frame_and_monitor(&self, old_layout: CutoutLayout) -> (RectPx, Monitor) {
@@ -494,12 +624,231 @@ impl CutoutState {
             .clone()
     }
 
+    pub(crate) fn toggle_annotating(&mut self) {
+        if self.annotate.open {
+            self.close_annotate();
+            return;
+        }
+        if self.editing {
+            return;
+        }
+        let Some(old_layout) = self.layout else { return };
+        let (frame_rect, monitor) = self.current_frame_and_monitor(old_layout);
+        let base_layout = old_layout.relocate(monitor, frame_rect);
+        let layout = base_layout.expand_for_annotation(annotate::reserve_height(&self.annotate, base_layout));
+        self.annotate_base_layout = Some(base_layout);
+        self.annotate_open_frame = Some(layout.frame_rect);
+        self.apply_layout(layout, monitor);
+        self.annotate.open = true;
+        self.toolbar_visible = true;
+    }
+
+    fn close_annotate(&mut self) {
+        self.close_note_editor();
+        if self.annotate.cancel_editing() {
+            self.rebuild_composition();
+        }
+        self.annotate.open = false;
+        let (Some(base_layout), Some(open_frame)) = (self.annotate_base_layout.take(), self.annotate_open_frame.take()) else {
+            return;
+        };
+        let current = native::window_rect_under_cursor().unwrap_or_else(|| self.layout.map_or(open_frame, |layout| layout.frame_rect));
+        let layout = base_layout.translate_frame(current.left - open_frame.left, current.top - open_frame.top);
+        self.apply_layout(layout, layout.monitor);
+    }
+
+    pub(crate) fn open_overall_note(&mut self, _tx: &mut Tx) {
+        if !self.annotate.open || self.annotate.editing {
+            return;
+        }
+        let Some(layout) = self.layout else { return };
+        let Some(overlay) = self.overlay_handle() else { return };
+        let frame_rect = native::window_rect_under_cursor().unwrap_or(layout.frame_rect);
+        let (scale_x, scale_y) = layout.monitor.scale();
+        let (field_x, field_y, field_width, field_height) = annotate::field_rect(layout);
+        let field = RectPx {
+            left: frame_rect.left.saturating_add((field_x * scale_x).round() as i32),
+            top: frame_rect.top.saturating_add((field_y * scale_y).round() as i32),
+            right: frame_rect.left.saturating_add(((field_x + field_width) * scale_x).ceil() as i32),
+            bottom: frame_rect.top.saturating_add(((field_y + field_height) * scale_y).ceil() as i32),
+        };
+
+        let editor_slot = Arc::clone(&self.note_editor);
+        let commit_handle = overlay.clone();
+        let on_commit = move |note: String| {
+            editor_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            commit_handle.update(move |state, _| {
+                state.annotate.committed_overall(note);
+                state.rebuild_composition();
+                state.resize_annotation_panel();
+            });
+        };
+        let editor_slot = Arc::clone(&self.note_editor);
+        let cancel_handle = overlay;
+        let on_cancel = move || {
+            editor_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            cancel_handle.update(|state, _| {
+                if state.annotate.cancel_editing() {
+                    state.rebuild_composition();
+                    state.resize_annotation_panel();
+                }
+            });
+        };
+
+        match native::open_note_editor(
+            field,
+            self.annotate.overall_note.clone(),
+            annotate::panel_scale(layout.frame_size.0),
+            scale_x,
+            scale_y,
+            on_commit,
+            on_cancel,
+        ) {
+            Ok(editor) => {
+                *self.note_editor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(editor);
+                self.annotate.begin_overall_edit();
+            }
+            Err(error) => eprintln!("Peel: could not open overall note editor: {error}"),
+        }
+    }
+
+    fn open_pin_note(&mut self, index: usize, is_new: bool, _tx: &mut Tx) {
+        if !self.annotate.open || self.annotate.editing || index >= self.annotate.pins.len() {
+            return;
+        }
+        let Some(layout) = self.layout else { return };
+        let Some(overlay) = self.overlay_handle() else { return };
+        let frame_rect = native::window_rect_under_cursor().unwrap_or(layout.frame_rect);
+        let Some(field) = self.pin_editor_rect(layout, frame_rect, index) else { return };
+        let (scale_x, scale_y) = layout.monitor.scale();
+        let initial_note = self.annotate.pins[index].note.clone();
+
+        let editor_slot = Arc::clone(&self.note_editor);
+        let commit_handle = overlay.clone();
+        let on_commit = move |note: String| {
+            editor_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            commit_handle.update(move |state, _| {
+                state.annotate.committed_pin(index, note);
+                state.rebuild_composition();
+                state.resize_annotation_panel();
+            });
+        };
+        let editor_slot = Arc::clone(&self.note_editor);
+        let cancel_handle = overlay;
+        let on_cancel = move || {
+            editor_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            cancel_handle.update(|state, _| {
+                if state.annotate.cancel_editing() {
+                    state.rebuild_composition();
+                    state.resize_annotation_panel();
+                }
+            });
+        };
+
+        match native::open_note_editor(
+            field,
+            initial_note,
+            annotate::panel_scale(layout.frame_size.0),
+            scale_x,
+            scale_y,
+            on_commit,
+            on_cancel,
+        ) {
+            Ok(editor) => {
+                *self.note_editor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(editor);
+                self.annotate.begin_pin_edit(index, is_new);
+            }
+            Err(error) => {
+                eprintln!("Peel: could not open pin note editor: {error}");
+                if is_new {
+                    self.annotate.pins.remove(index);
+                    self.rebuild_composition();
+                    self.resize_annotation_panel();
+                }
+            }
+        }
+    }
+
+    fn pin_editor_rect(&self, layout: CutoutLayout, frame: RectPx, index: usize) -> Option<RectPx> {
+        let pin = self.annotate.pins.get(index)?;
+        let (source_width, source_height) = self.image.as_ref()?.size();
+        let (screen_x, screen_y, screen_width, screen_height) = self.fitted_screenshot_rect(layout)?;
+        let (scale_x, scale_y) = layout.monitor.scale();
+        let (point_x, point_y) = (
+            screen_x + ((pin.x.min(source_width.saturating_sub(1)) as f32 + 0.5) / source_width.max(1) as f32) * screen_width,
+            screen_y + ((pin.y.min(source_height.saturating_sub(1)) as f32 + 0.5) / source_height.max(1) as f32) * screen_height,
+        );
+        let anchor_x = frame.left.saturating_add((point_x * scale_x).round() as i32);
+        let anchor_y = frame.top.saturating_add((point_y * scale_y).round() as i32);
+        let width = points_to_pixels(220.0, scale_x).min(layout.monitor.width);
+        let height = points_to_pixels(34.0, scale_y).min(layout.monitor.height);
+        let gap = points_to_pixels(10.0, scale_x);
+        let preferred_left = if anchor_x.saturating_add(gap).saturating_add(width) <= layout.monitor.bounds().right {
+            anchor_x.saturating_add(gap)
+        } else {
+            anchor_x.saturating_sub(gap).saturating_sub(width)
+        };
+        let preferred_top = anchor_y.saturating_sub(height / 2);
+        Some(clamped_frame(layout.monitor, preferred_left, preferred_top, width, height))
+    }
+
+    pub(crate) fn add_pin_at_cursor(&mut self, tx: &mut Tx) {
+        if !self.annotate.open || self.annotate.editing {
+            return;
+        }
+        let Some(layout) = self.layout else { return };
+        let Some(source) = self.image.as_ref() else { return };
+        let (source_width, source_height) = source.size();
+        let (scale_x, scale_y) = layout.monitor.scale();
+        let frame = native::window_rect_under_cursor().unwrap_or(layout.frame_rect);
+        let Ok(cursor) = native::cursor_position() else { return };
+        let Some((left, top, width, height)) = self.fitted_screenshot_rect(layout) else { return };
+        let local_x = (cursor.x - frame.left) as f32 / scale_x;
+        let local_y = (cursor.y - frame.top) as f32 / scale_y;
+        if local_x < left || local_y < top || local_x >= left + width || local_y >= top + height {
+            return;
+        }
+        let source_x = (((local_x - left) / width) * source_width as f32).floor().clamp(0.0, source_width.saturating_sub(1) as f32) as u32;
+        let source_y = (((local_y - top) / height) * source_height as f32).floor().clamp(0.0, source_height.saturating_sub(1) as f32) as u32;
+        let index = self.annotate.pins.len();
+        self.annotate.pins.push(annotate::Pin { x: source_x, y: source_y, note: String::new() });
+        self.rebuild_composition();
+        self.resize_annotation_panel();
+        self.open_pin_note(index, true, tx);
+    }
+
+    fn resize_annotation_panel(&mut self) {
+        if !self.annotate.open {
+            return;
+        }
+        let (Some(layout), Some(base_layout), Some(open_frame)) =
+            (self.layout, self.annotate_base_layout, self.annotate_open_frame)
+        else {
+            return;
+        };
+        let current = native::window_rect_under_cursor().unwrap_or(layout.frame_rect);
+        let shifted_base = base_layout.translate_frame(current.left - open_frame.left, current.top - open_frame.top);
+        let expanded = shifted_base.expand_for_annotation(annotate::reserve_height(&self.annotate, shifted_base));
+        self.annotate_base_layout = Some(shifted_base);
+        self.annotate_open_frame = Some(expanded.frame_rect);
+        self.apply_layout(expanded, expanded.monitor);
+    }
+
+    fn close_note_editor(&mut self) {
+        self.annotate.editing = false;
+        let editor = self.note_editor.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(editor) = editor {
+            native::close_note_editor(editor);
+        }
+    }
+
     fn set_feedback(&mut self, feedback: Option<Feedback>) {
         self.feedback = feedback;
         self.feedback_generation = self.feedback_generation.wrapping_add(1);
     }
 
     pub(crate) fn dismiss(&mut self) {
+        self.close_note_editor();
         self.clear();
         let handle = self
             .dismiss_handle
@@ -538,9 +887,21 @@ pub fn view(state: &CutoutState, _cx: &mut Cx<CutoutState>) -> El {
         .absolute(layout.image_origin.0, layout.image_origin.1)
         .size(layout.image_size.0, layout.image_size.1)
         .radius(FRAME_RADIUS)
-        .hit()
-        .window_drag()
-        .cursor(Cursor::Grab);
+        .cursor(if state.annotate.open { Cursor::Crosshair } else { Cursor::Grab });
+    if state.annotate.open {
+        image_element = image_element.hit();
+        if let Some((left, top, width, height)) = state.fitted_screenshot_rect(layout) {
+            let relative = (
+                left - layout.image_origin.0,
+                top - layout.image_origin.1,
+                width,
+                height,
+            );
+            image_element = add_drag_regions(image_element, relative, layout.image_size);
+        }
+    } else {
+        image_element = image_element.hit().window_drag();
+    }
     // Rune stores a single animation track per element. Carry the shadow
     // inside the moving frame so it can deepen independently of the lift.
     let mut frame = el()
@@ -574,6 +935,34 @@ pub fn view(state: &CutoutState, _cx: &mut Cx<CutoutState>) -> El {
                 .border(0.7, Color { r: 0.95, g: 0.91, b: 1.0, a: 0.72 })
                 .clip_rounded((FRAME_RADIUS - 0.8).max(0.0)),
         );
+    if state.annotate.open {
+        if let Some((left, top, width, height)) = state.fitted_screenshot_rect(layout) {
+            let relative_left = left - layout.image_origin.0;
+            let relative_top = top - layout.image_origin.1;
+            image_element = image_element.child(
+                el()
+                    .key("peel-annotate-screenshot-hit")
+                    .absolute(relative_left, relative_top)
+                    .size(width, height)
+                    .hit()
+                    .cursor(Cursor::Crosshair)
+                    .on_press(|state: &mut CutoutState, tx: &mut Tx| state.add_pin_at_cursor(tx)),
+            );
+            if let Some((source_width, source_height)) = state.image.as_ref().map(Pixels::size) {
+                for (index, pin) in state.annotate.pins.iter().enumerate() {
+                    let center_x = relative_left
+                        + ((pin.x.min(source_width.saturating_sub(1)) as f32 + 0.5)
+                            / source_width.max(1) as f32)
+                            * width;
+                    let center_y = relative_top
+                        + ((pin.y.min(source_height.saturating_sub(1)) as f32 + 0.5)
+                            / source_height.max(1) as f32)
+                            * height;
+                    image_element = image_element.child(pin_badge(index + 1, center_x, center_y));
+                }
+            }
+        }
+    }
 
     let close = close_button(layout.close_origin, layout.close_size);
     let mut root = el()
@@ -581,7 +970,7 @@ pub fn view(state: &CutoutState, _cx: &mut Cx<CutoutState>) -> El {
         .on_hover_change(|state: &mut CutoutState, inside, _| {
             if inside {
                 state.toolbar_visible = true;
-            } else if !state.editing {
+            } else if !state.editing && !state.annotate.open {
                 state.toolbar_visible = false;
                 state.set_feedback(None);
             }
@@ -598,10 +987,74 @@ pub fn view(state: &CutoutState, _cx: &mut Cx<CutoutState>) -> El {
     }
     root = root.child(close);
     if state.toolbar_visible {
-        root.child(toolbar::view(state, layout.toolbar_origin, layout.toolbar_scale))
+        root = root.child(toolbar::view(state, layout.toolbar_origin, layout.toolbar_scale));
+    }
+    if state.annotate.open {
+        root.child(annotate::view(state, layout))
     } else {
         root
     }
+}
+
+fn add_drag_regions(
+    mut root: El,
+    screenshot: (f32, f32, f32, f32),
+    image_size: (f32, f32),
+) -> El {
+    let (left, top, width, height) = screenshot;
+    root = add_drag_region(root, "peel-annotate-drag-top", 0.0, 0.0, image_size.0, top);
+    root = add_drag_region(
+        root,
+        "peel-annotate-drag-bottom",
+        0.0,
+        top + height,
+        image_size.0,
+        image_size.1 - top - height,
+    );
+    root = add_drag_region(root, "peel-annotate-drag-left", 0.0, top, left, height);
+    add_drag_region(
+        root,
+        "peel-annotate-drag-right",
+        left + width,
+        top,
+        image_size.0 - left - width,
+        height,
+    )
+}
+
+fn add_drag_region(root: El, key: &'static str, x: f32, y: f32, width: f32, height: f32) -> El {
+    if width <= 0.5 || height <= 0.5 {
+        return root;
+    }
+    root.child(
+        el()
+            .key(key)
+            .absolute(x, y)
+            .size(width, height)
+            .hit()
+            .window_drag()
+            .cursor(Cursor::Grab),
+    )
+}
+
+fn pin_badge(number: usize, center_x: f32, center_y: f32) -> El {
+    let size = PIN_BADGE_SIZE;
+    let label = format!("Pin {number}");
+    el()
+        .key(format!("peel-pin-{number}"))
+        .absolute(center_x - size * 0.5, center_y - size * 0.5)
+        .size(size, size)
+        .radius(size * 0.5)
+        .fill(Color { r: 1.0, g: 0.353, b: 0.122, a: 1.0 })
+        .border(3.0, Color::WHITE)
+        .hit()
+        .role("button")
+        .label(label)
+        .help(format!("Edit note for pin {number}"))
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut CutoutState, tx: &mut Tx| state.open_pin_note(number - 1, false, tx))
+        .center()
+        .child(text(number.to_string()).font(TextStyle::new(16.0, 750.0)).color(Color::WHITE))
 }
 
 fn close_button(origin: (f32, f32), size: (f32, f32)) -> El {
