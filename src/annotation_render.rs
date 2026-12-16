@@ -5,9 +5,9 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{GetLastError, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
-    DIB_RGB_COLORS, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject, DrawTextW, Ellipse,
-    FF_DONTCARE, FillRect, FW_BOLD, FW_NORMAL, GetDC, OUT_DEFAULT_PRECIS, PS_SOLID, ReleaseDC,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD, FW_NORMAL,
+    GdiFlush, GetDC, OUT_DEFAULT_PRECIS, ReleaseDC,
     SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::Gdi::{HDC, HFONT, HGDIOBJ};
@@ -216,7 +216,9 @@ pub(crate) fn render(
         pixel[3] = 0;
     }
 
-    let result = draw_annotations(dc, width, base_height, source_width, source_height, source_rect, pins, notes);
+    let mut canvas = Canvas { pixels: &mut *dib, width: width as i32, height: height as i32 };
+    let result = draw_annotations(dc, &mut canvas, width, base_height, source_width, source_height, source_rect, pins, notes);
+    unsafe { GdiFlush(); }
     if result.is_ok() {
         for (rgba_pixel, pixel) in rgba.chunks_exact_mut(4).zip(dib.chunks_exact(4)) {
             rgba_pixel[0] = pixel[2];
@@ -237,6 +239,7 @@ pub(crate) fn render(
 
 fn draw_annotations(
     dc: HDC,
+    canvas: &mut Canvas,
     width: u32,
     base_height: u32,
     source_width: u32,
@@ -257,7 +260,7 @@ fn draw_annotations(
     for (index, pin) in pins.iter().enumerate() {
         let center_x = source_rect.0 + ((pin.x.min(source_width.saturating_sub(1)) as f64 + 0.5) / source_width.max(1) as f64) * source_rect.2;
         let center_y = source_rect.1 + ((pin.y.min(source_height.saturating_sub(1)) as f64 + 0.5) / source_height.max(1) as f64) * source_rect.3;
-        if let Err(error) = draw_badge(dc, center_x.round() as i32, center_y.round() as i32, screenshot_badge, index + 1) {
+        if let Err(error) = draw_badge(dc, canvas, center_x, center_y, screenshot_badge, index + 1) {
             badge_error = Some(error);
             break;
         }
@@ -272,29 +275,26 @@ fn draw_annotations(
 
     let Some(notes) = notes else { return Ok(()) };
     let strip_top = base_height as i32;
-    let strip = RECT {
-        left: 0,
-        top: strip_top,
-        right: width as i32,
-        bottom: strip_top.saturating_add(notes.height as i32),
-    };
-    let background = unsafe { CreateSolidBrush(colorref(247, 246, 243)) };
-    if background.is_null() {
-        return Err("Could not create the notes strip background".into());
-    }
-    let divider_height = (notes.font_size / 8).max(2);
-    let divider_rect = RECT { left: 0, top: strip_top, right: width as i32, bottom: strip_top + divider_height };
-    let divider = unsafe { CreateSolidBrush(colorref(196, 190, 205)) };
-    if divider.is_null() {
-        unsafe { DeleteObject(background as HGDIOBJ); }
-        return Err("Could not create the notes strip divider".into());
-    }
-    unsafe {
-        FillRect(dc, &strip, background);
-        FillRect(dc, &divider_rect, divider);
-        DeleteObject(background as HGDIOBJ);
-        DeleteObject(divider as HGDIOBJ);
-    }
+    let strip_bottom = strip_top.saturating_add(notes.height as i32);
+    let divider_height = (notes.font_size as f64 * 0.16).clamp(2.5, 6.5);
+    unsafe { GdiFlush(); }
+    canvas.fill_horizontal_gradient(
+        0,
+        strip_top,
+        width as i32,
+        strip_bottom,
+        (255, 250, 246),
+        (247, 247, 255),
+        1.0,
+    );
+    canvas.fill_gradient_line(
+        0,
+        strip_top as f64 + 0.25,
+        width as i32,
+        divider_height,
+        (157, 94, 255),
+        (57, 137, 255),
+    );
 
     let font = create_font(notes.font_size, FW_NORMAL as i32);
     let bold_font = create_font(((notes.badge_diameter as f32 * 0.52).round() as i32).max(14), FW_BOLD as i32);
@@ -311,10 +311,10 @@ fn draw_annotations(
         for row in &notes.rows {
             let row_top = strip_top.saturating_add(row.top);
             if let Some(number) = row.number {
-                let center_x = notes.margin + notes.badge_diameter / 2;
-                let center_y = row_top + row.height / 2;
+                let center_x = notes.margin as f64 + notes.badge_diameter as f64 / 2.0;
+                let center_y = row_top as f64 + row.height as f64 / 2.0;
                 unsafe { SelectObject(dc, bold_font as HGDIOBJ); }
-                draw_badge(dc, center_x, center_y, notes.badge_diameter, number)?;
+                draw_badge(dc, canvas, center_x, center_y, notes.badge_diameter, number)?;
                 unsafe {
                     SelectObject(dc, font as HGDIOBJ);
                     SetTextColor(dc, colorref(34, 31, 39));
@@ -342,71 +342,121 @@ fn draw_annotations(
     draw_rows
 }
 
-fn draw_badge(dc: HDC, center_x: i32, center_y: i32, diameter: i32, number: usize) -> Result<(), String> {
-    let outer_left = center_x - diameter / 2;
-    let outer_top = center_y - diameter / 2;
-    let outer_right = outer_left.saturating_add(diameter);
-    let outer_bottom = outer_top.saturating_add(diameter);
-    let white_brush = unsafe { CreateSolidBrush(colorref(255, 255, 255)) };
-    let white_pen = unsafe { CreatePen(PS_SOLID, 1, colorref(255, 255, 255)) };
-    let red_brush = unsafe { CreateSolidBrush(colorref(255, 90, 31)) };
-    let red_pen = unsafe { CreatePen(PS_SOLID, 1, colorref(255, 90, 31)) };
-    if white_brush.is_null() || white_pen.is_null() || red_brush.is_null() || red_pen.is_null() {
-        unsafe {
-            if !white_brush.is_null() { DeleteObject(white_brush as HGDIOBJ); }
-            if !white_pen.is_null() { DeleteObject(white_pen as HGDIOBJ); }
-            if !red_brush.is_null() { DeleteObject(red_brush as HGDIOBJ); }
-            if !red_pen.is_null() { DeleteObject(red_pen as HGDIOBJ); }
+struct Canvas<'a> {
+    pixels: &'a mut [u8],
+    width: i32,
+    height: i32,
+}
+
+impl Canvas<'_> {
+    fn fill_horizontal_gradient(
+        &mut self,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        start: (u8, u8, u8),
+        end: (u8, u8, u8),
+        opacity: f64,
+    ) {
+        let left = left.max(0);
+        let right = right.min(self.width);
+        let top = top.max(0);
+        let bottom = bottom.min(self.height);
+        let span = (right - left).max(1) as f64;
+        for y in top..bottom {
+            for x in left..right {
+                let amount = ((x as f64 + 0.5 - left as f64) / span).clamp(0.0, 1.0);
+                let color = interpolate_color(start, end, amount);
+                self.blend_pixel(x, y, color, opacity);
+            }
         }
-        return Err("Could not create a pin badge".into());
-    }
-    let edge_brush = unsafe { CreateSolidBrush(colorref(58, 36, 30)) };
-    let edge_pen = unsafe { CreatePen(PS_SOLID, 1, colorref(58, 36, 30)) };
-    if edge_brush.is_null() || edge_pen.is_null() {
-        unsafe {
-            if !edge_brush.is_null() { DeleteObject(edge_brush as HGDIOBJ); }
-            if !edge_pen.is_null() { DeleteObject(edge_pen as HGDIOBJ); }
-            DeleteObject(white_brush as HGDIOBJ);
-            DeleteObject(white_pen as HGDIOBJ);
-            DeleteObject(red_brush as HGDIOBJ);
-            DeleteObject(red_pen as HGDIOBJ);
-        }
-        return Err("Could not create a pin badge".into());
-    }
-    let edge = (diameter / 22).max(1);
-    let old_brush = unsafe { SelectObject(dc, edge_brush as HGDIOBJ) };
-    let old_pen = unsafe { SelectObject(dc, edge_pen as HGDIOBJ) };
-    unsafe { Ellipse(dc, outer_left - edge, outer_top - edge, outer_right + edge, outer_bottom + edge); }
-    unsafe {
-        SelectObject(dc, white_brush as HGDIOBJ);
-        SelectObject(dc, white_pen as HGDIOBJ);
-        Ellipse(dc, outer_left, outer_top, outer_right, outer_bottom);
-        SelectObject(dc, red_brush as HGDIOBJ);
-        SelectObject(dc, red_pen as HGDIOBJ);
-    }
-    let inset = (diameter as f32 * 0.12).round() as i32;
-    unsafe {
-        Ellipse(
-            dc,
-            outer_left + inset,
-            outer_top + inset,
-            outer_right - inset,
-            outer_bottom - inset,
-        );
-    }
-    unsafe {
-        SelectObject(dc, old_pen);
-        SelectObject(dc, old_brush);
-        DeleteObject(white_brush as HGDIOBJ);
-        DeleteObject(white_pen as HGDIOBJ);
-        DeleteObject(red_brush as HGDIOBJ);
-        DeleteObject(red_pen as HGDIOBJ);
-        DeleteObject(edge_brush as HGDIOBJ);
-        DeleteObject(edge_pen as HGDIOBJ);
     }
 
+    fn fill_gradient_line(
+        &mut self,
+        left: i32,
+        top: f64,
+        right: i32,
+        thickness: f64,
+        start: (u8, u8, u8),
+        end: (u8, u8, u8),
+    ) {
+        let line_top = top;
+        let line_bottom = line_top + thickness.max(1.0);
+        let top = line_top.floor() as i32;
+        let bottom = line_bottom.ceil() as i32;
+        let left = left.max(0);
+        let right = right.min(self.width);
+        for y in top.max(0)..bottom.min(self.height) {
+            let pixel_top = y as f64;
+            let coverage = (line_bottom.min(pixel_top + 1.0) - line_top.max(pixel_top)).clamp(0.0, 1.0);
+            for x in left..right {
+                let amount = ((x as f64 + 0.5 - left as f64) / (right - left).max(1) as f64).clamp(0.0, 1.0);
+                let color = interpolate_color(start, end, amount);
+                self.blend_pixel(x, y, color, coverage);
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, center_x: f64, center_y: f64, radius: f64, feather: f64, color: (u8, u8, u8), opacity: f64) {
+        let reach = radius + feather;
+        let left = ((center_x - reach).floor() as i32).max(0);
+        let right = ((center_x + reach).ceil() as i32).min(self.width);
+        let top = ((center_y - reach).floor() as i32).max(0);
+        let bottom = ((center_y + reach).ceil() as i32).min(self.height);
+        for y in top..bottom {
+            for x in left..right {
+                let dx = x as f64 + 0.5 - center_x;
+                let dy = y as f64 + 0.5 - center_y;
+                let distance = (dx * dx + dy * dy).sqrt();
+                let coverage = ((radius + feather / 2.0 - distance) / feather).clamp(0.0, 1.0) * opacity;
+                if coverage <= 0.0 {
+                    continue;
+                }
+                self.blend_pixel(x, y, color, coverage);
+            }
+        }
+    }
+
+    fn blend_pixel(&mut self, x: i32, y: i32, color: (u8, u8, u8), opacity: f64) {
+        if opacity <= 0.0 {
+            return;
+        }
+        let index = ((y * self.width + x) * 4) as usize;
+        let pixel = &mut self.pixels[index..index + 3];
+        for (channel, value) in pixel.iter_mut().zip([color.2, color.1, color.0]) {
+            *channel = (value as f64 * opacity + *channel as f64 * (1.0 - opacity)).round() as u8;
+        }
+    }
+}
+
+fn interpolate_color(start: (u8, u8, u8), end: (u8, u8, u8), amount: f64) -> (u8, u8, u8) {
+    let interpolate = |from: u8, to: u8| {
+        (from as f64 + (to as f64 - from as f64) * amount).round() as u8
+    };
+    (interpolate(start.0, end.0), interpolate(start.1, end.1), interpolate(start.2, end.2))
+}
+
+fn draw_badge(dc: HDC, canvas: &mut Canvas, center_x: f64, center_y: f64, diameter: i32, number: usize) -> Result<(), String> {
+    let diameter_f = diameter as f64;
+    let radius = diameter_f / 2.0;
+    let ring = (diameter_f * 0.09).max(2.0);
+    unsafe { GdiFlush(); }
+    canvas.fill_circle(center_x, center_y, radius, diameter_f * 0.52, (255, 90, 31), 0.18);
+    canvas.fill_circle(center_x, center_y + diameter_f * 0.06, radius + diameter_f * 0.02, diameter_f * 0.16, (20, 12, 30), 0.32);
+    canvas.fill_circle(center_x, center_y, radius, 1.0, (255, 255, 255), 1.0);
+    canvas.fill_circle(center_x, center_y, radius - ring, 1.0, (255, 90, 31), 1.0);
+
+    let outer_left = (center_x - radius).round() as i32;
+    let outer_top = (center_y - radius).round() as i32;
     let number_text = utf16(&number.to_string());
-    let mut text_rect = RECT { left: outer_left, top: outer_top, right: outer_right, bottom: outer_bottom };
+    let mut text_rect = RECT {
+        left: outer_left,
+        top: outer_top,
+        right: outer_left.saturating_add(diameter),
+        bottom: outer_top.saturating_add(diameter),
+    };
     unsafe {
         SetTextColor(dc, colorref(255, 255, 255));
         DrawTextW(dc, number_text.as_ptr(), -1, &mut text_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
