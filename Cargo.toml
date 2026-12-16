@@ -12,6 +12,7 @@ opt-level = 2
 rune = { git = "https://github.com/anomalyco/rune", rev = "6336681860a202ef8e61db622e7651e62c1208c2", default-features = false, features = ["embedded-fonts"] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_System_DataExchange",
     "Win32_System_Memory",

@@ -23,12 +23,19 @@ pub(crate) struct Pin {
     pub(crate) note: String,
 }
 
+#[derive(Clone)]
+struct Snapshot {
+    overall_note: String,
+    pins: Vec<Pin>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) open: bool,
     pub(crate) editing: bool,
     pub(crate) overall_note: String,
     pub(crate) pins: Vec<Pin>,
+    undo: Vec<Snapshot>,
     editing_pin: Option<usize>,
     new_pin: Option<usize>,
 }
@@ -51,21 +58,86 @@ impl State {
     }
 
     pub(crate) fn committed_overall(&mut self, note: String) {
-        self.overall_note = note;
+        if self.overall_note != note {
+            self.save_undo();
+            self.overall_note = note;
+        }
         self.finish_editing();
     }
 
-    pub(crate) fn committed_pin(&mut self, index: usize, note: String) {
-        if let Some(pin) = self.pins.get_mut(index) {
-            pin.note = note;
+    pub(crate) fn committed_pin(&mut self, index: usize, note: String, is_new: bool) {
+        let Some(pin) = self.pins.get(index) else {
+            self.finish_editing();
+            return;
+        };
+        if !is_new && note.trim().is_empty() {
+            self.delete_pin(index);
+            return;
+        }
+        if pin.note != note {
+            self.save_undo();
+            self.pins[index].note = note;
         }
         self.finish_editing();
+    }
+
+    pub(crate) fn add_pin(&mut self, pin: Pin) -> usize {
+        self.save_undo();
+        let index = self.pins.len();
+        self.pins.push(pin);
+        index
+    }
+
+    pub(crate) fn move_pin(&mut self, index: usize, x: u32, y: u32) -> bool {
+        let Some(pin) = self.pins.get(index) else { return false };
+        if (pin.x, pin.y) == (x, y) {
+            return false;
+        }
+        self.save_undo();
+        self.pins[index].x = x;
+        self.pins[index].y = y;
+        true
+    }
+
+    pub(crate) fn delete_pin(&mut self, index: usize) -> bool {
+        if index >= self.pins.len() {
+            return false;
+        }
+        self.save_undo();
+        self.pins.remove(index);
+        self.finish_editing();
+        true
+    }
+
+    pub(crate) fn discard_added_pin(&mut self, index: usize) {
+        if index < self.pins.len() {
+            self.pins.remove(index);
+            self.undo.pop();
+        }
+    }
+
+    pub(crate) fn undo(&mut self) -> bool {
+        if !self.open || self.editing {
+            return false;
+        }
+        let Some(snapshot) = self.undo.pop() else { return false };
+        self.overall_note = snapshot.overall_note;
+        self.pins = snapshot.pins;
+        true
+    }
+
+    fn save_undo(&mut self) {
+        self.undo.push(Snapshot {
+            overall_note: self.overall_note.clone(),
+            pins: self.pins.clone(),
+        });
     }
 
     pub(crate) fn cancel_editing(&mut self) -> bool {
         let removed = self.new_pin.take().is_some_and(|index| {
             if self.pins.get(index).is_some_and(|pin| pin.note.is_empty()) {
                 self.pins.remove(index);
+                self.undo.pop();
                 true
             } else {
                 false

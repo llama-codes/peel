@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use rune::{
     Beat, Color, Cursor, Cx, DisplayTarget, Easing, El, NativeDisplayId, OverlayHandle,
     OverlayInput, Pixels, Shadow, ShadowBeat, ShadowSequence, Sequence, Spring, SurfaceFit,
-    TextStyle, Tx, el, text,
+    Tx, el,
 };
 
 use crate::annotate::{self, State as AnnotateState};
@@ -62,12 +62,44 @@ const FRAME_RADIUS: f32 = 8.0;
 const IMAGE_INSET: f32 = 1.5;
 const RESULT_MARGIN: f32 = 20.0;
 const MAGIC_PADDING: f32 = 84.0;
-const PIN_BADGE_SIZE: f32 = 34.0;
-
 struct ComposedImage {
     preview: Pixels,
     export: Option<Pixels>,
     source_rect: composition::ImageRect,
+}
+
+struct PinDrag {
+    index: usize,
+    origin: Point,
+    last_cursor: Point,
+    preview: (u32, u32),
+    frame: RectPx,
+    moved: bool,
+    heading: (f32, f32),
+}
+
+#[derive(Clone, Copy, Default)]
+struct PinVisualState {
+    id: u64,
+    place_serial: Option<u64>,
+    note_save_serial: u64,
+    move_serial: u64,
+    previous_number: Option<usize>,
+    number_serial: u64,
+    entry_serial: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PinDeletion {
+    id: u64,
+    position: (u32, u32),
+    number: usize,
+    serial: u64,
+}
+
+struct CopyMagic {
+    serial: u64,
+    pin_positions: Vec<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -322,8 +354,20 @@ pub struct CutoutState {
     dismiss_handle: Arc<Mutex<Option<OverlayHandle<CutoutState>>>>,
     note_editor: Arc<Mutex<Option<native::NoteEditor>>>,
     visible: Arc<AtomicBool>,
+    pointer_active: Arc<AtomicBool>,
+    undo_active: Arc<AtomicBool>,
     annotate_base_layout: Option<CutoutLayout>,
     annotate_open_frame: Option<RectPx>,
+    pin_drag: Option<PinDrag>,
+    pointer_left_down: bool,
+    pin_visuals: Vec<PinVisualState>,
+    next_pin_visual_id: u64,
+    pin_deletion: Option<PinDeletion>,
+    next_pin_effect_serial: u64,
+    annotate_entry_serial: u64,
+    next_annotate_entry_serial: u64,
+    copy_magic: Option<CopyMagic>,
+    next_copy_magic_serial: u64,
 }
 
 impl CutoutState {
@@ -331,6 +375,8 @@ impl CutoutState {
         dismiss_handle: Arc<Mutex<Option<OverlayHandle<CutoutState>>>>,
         note_editor: Arc<Mutex<Option<native::NoteEditor>>>,
         visible: Arc<AtomicBool>,
+        pointer_active: Arc<AtomicBool>,
+        undo_active: Arc<AtomicBool>,
         monitor: Monitor,
         monitors: Vec<Monitor>,
     ) -> Self {
@@ -350,8 +396,20 @@ impl CutoutState {
             dismiss_handle,
             note_editor,
             visible,
+            pointer_active,
+            undo_active,
             annotate_base_layout: None,
             annotate_open_frame: None,
+            pin_drag: None,
+            pointer_left_down: false,
+            pin_visuals: Vec::new(),
+            next_pin_visual_id: 1,
+            pin_deletion: None,
+            next_pin_effect_serial: 1,
+            annotate_entry_serial: 0,
+            next_annotate_entry_serial: 1,
+            copy_magic: None,
+            next_copy_magic_serial: 1,
         }
     }
 
@@ -363,6 +421,17 @@ impl CutoutState {
         self.monitor = layout.monitor;
         self.settings = Settings::default();
         self.annotate = AnnotateState::default();
+        self.undo_active.store(false, Ordering::Release);
+        self.pin_drag = None;
+        self.pointer_left_down = false;
+        self.pin_visuals.clear();
+        self.next_pin_visual_id = 1;
+        self.pin_deletion = None;
+        self.next_pin_effect_serial = 1;
+        self.annotate_entry_serial = 0;
+        self.next_annotate_entry_serial = 1;
+        self.copy_magic = None;
+        self.next_copy_magic_serial = 1;
         self.annotate_base_layout = None;
         self.annotate_open_frame = None;
         self.editing = false;
@@ -379,6 +448,17 @@ impl CutoutState {
         self.toolbar_visible = false;
         self.settings = Settings::default();
         self.annotate = AnnotateState::default();
+        self.undo_active.store(false, Ordering::Release);
+        self.pin_drag = None;
+        self.pointer_left_down = false;
+        self.pin_visuals.clear();
+        self.next_pin_visual_id = 1;
+        self.pin_deletion = None;
+        self.next_pin_effect_serial = 1;
+        self.annotate_entry_serial = 0;
+        self.next_annotate_entry_serial = 1;
+        self.copy_magic = None;
+        self.next_copy_magic_serial = 1;
         self.annotate_base_layout = None;
         self.annotate_open_frame = None;
         self.set_feedback(None);
@@ -478,9 +558,11 @@ impl CutoutState {
     pub(crate) fn copy_current(&mut self) {
         self.close_note_editor();
         if self.annotate.cancel_editing() {
+            self.sync_pin_visual_count();
             self.rebuild_composition();
             self.resize_annotation_panel();
         }
+        self.trigger_copy_magic();
         let result = self
             .export_image()
             .and_then(|image| image.with_rgba(|width, height, rgba| native::write_clipboard_rgba(width, height, rgba)));
@@ -496,6 +578,7 @@ impl CutoutState {
     pub(crate) fn save_current(&mut self) {
         self.close_note_editor();
         if self.annotate.cancel_editing() {
+            self.sync_pin_visual_count();
             self.rebuild_composition();
             self.resize_annotation_panel();
         }
@@ -597,6 +680,114 @@ impl CutoutState {
         ))
     }
 
+    fn new_pin_visual(&mut self, placed: bool) -> PinVisualState {
+        let id = self.next_pin_visual_id.max(1);
+        self.next_pin_visual_id = id.wrapping_add(1).max(1);
+        PinVisualState { id, place_serial: placed.then_some(id), ..PinVisualState::default() }
+    }
+
+    fn reset_pin_visuals(&mut self) {
+        self.pin_visuals.clear();
+        let pin_count = self.annotate.pins.len();
+        for _ in 0..pin_count {
+            let visual = self.new_pin_visual(false);
+            self.pin_visuals.push(visual);
+        }
+        self.pin_deletion = None;
+    }
+
+    fn sync_pin_visual_count(&mut self) {
+        self.pin_visuals.truncate(self.annotate.pins.len());
+        while self.pin_visuals.len() < self.annotate.pins.len() {
+            let visual = self.new_pin_visual(false);
+            self.pin_visuals.push(visual);
+        }
+    }
+
+    fn trigger_copy_magic(&mut self) {
+        if !self.pin_animations_enabled() || !self.annotate.has_annotations() {
+            self.copy_magic = None;
+            return;
+        }
+        let serial = self.next_copy_magic_serial.max(1);
+        self.next_copy_magic_serial = serial.wrapping_add(1).max(1);
+        self.copy_magic = Some(CopyMagic {
+            serial,
+            pin_positions: self.annotate.pins.iter().map(|pin| (pin.x, pin.y)).collect(),
+        });
+    }
+
+    fn pin_animations_enabled(&self) -> bool {
+        self.layout.is_some_and(|layout| layout.magic_enabled)
+    }
+
+    fn point_center_in_image(&self, position: (u32, u32), layout: CutoutLayout) -> Option<(f32, f32)> {
+        let (source_width, source_height) = self.image.as_ref()?.size();
+        let (left, top, width, height) = self.fitted_screenshot_rect(layout)?;
+        Some((
+            left - layout.image_origin.0
+                + (position.0.min(source_width.saturating_sub(1)) as f32 + 0.5)
+                    / source_width.max(1) as f32
+                    * width,
+            top - layout.image_origin.1
+                + (position.1.min(source_height.saturating_sub(1)) as f32 + 0.5)
+                    / source_height.max(1) as f32
+                    * height,
+        ))
+    }
+
+    fn pin_center_in_image(&self, index: usize, layout: CutoutLayout) -> Option<(f32, f32)> {
+        let pin = self.annotate.pins.get(index)?;
+        let position = self
+            .pin_drag
+            .as_ref()
+            .filter(|drag| drag.index == index && drag.moved)
+            .map_or((pin.x, pin.y), |drag| drag.preview);
+        self.point_center_in_image(position, layout)
+    }
+
+    fn trigger_pin_note_saved(&mut self, index: usize) {
+        self.sync_pin_visual_count();
+        if let Some(visual) = self.pin_visuals.get_mut(index) {
+            visual.note_save_serial = visual.note_save_serial.wrapping_add(1).max(1);
+        }
+    }
+
+    fn trigger_pin_moved(&mut self, index: usize) {
+        self.sync_pin_visual_count();
+        if let Some(visual) = self.pin_visuals.get_mut(index) {
+            visual.move_serial = visual.move_serial.wrapping_add(1).max(1);
+        }
+    }
+
+    fn delete_pin_with_effect(&mut self, index: usize) -> bool {
+        self.sync_pin_visual_count();
+        let Some(pin) = self.annotate.pins.get(index) else { return false };
+        let position = (pin.x, pin.y);
+        let Some(visual) = self.pin_visuals.get(index) else { return false };
+        let deletion = PinDeletion {
+            id: visual.id,
+            position,
+            number: index + 1,
+            serial: self.next_pin_effect_serial,
+        };
+        if !self.annotate.delete_pin(index) {
+            return false;
+        }
+        self.pin_visuals.remove(index);
+        if self.pin_animations_enabled() {
+            self.next_pin_effect_serial = self.next_pin_effect_serial.wrapping_add(1).max(1);
+            self.pin_deletion = Some(deletion);
+            for (new_index, visual) in self.pin_visuals.iter_mut().enumerate().skip(index) {
+                visual.previous_number = Some(new_index + 2);
+                visual.number_serial = deletion.serial;
+            }
+        } else {
+            self.pin_deletion = None;
+        }
+        true
+    }
+
     fn current_frame_and_monitor(&self, old_layout: CutoutLayout) -> (RectPx, Monitor) {
         let frame = native::window_rect_under_cursor().unwrap_or(old_layout.frame_rect);
         let cursor = native::cursor_position().ok();
@@ -639,16 +830,39 @@ impl CutoutState {
         self.annotate_base_layout = Some(base_layout);
         self.annotate_open_frame = Some(layout.frame_rect);
         self.apply_layout(layout, monitor);
+        self.sync_pin_visual_count();
+        if self.pin_animations_enabled() {
+            let serial = self.next_annotate_entry_serial.max(1);
+            self.next_annotate_entry_serial = serial.wrapping_add(1).max(1);
+            self.annotate_entry_serial = serial;
+            for visual in &mut self.pin_visuals {
+                visual.place_serial = None;
+                visual.note_save_serial = 0;
+                visual.move_serial = 0;
+                visual.previous_number = None;
+                visual.number_serial = 0;
+                visual.entry_serial = serial;
+            }
+        } else {
+            self.annotate_entry_serial = 0;
+            for visual in &mut self.pin_visuals {
+                visual.entry_serial = 0;
+            }
+        }
         self.annotate.open = true;
+        self.sync_undo_active();
         self.toolbar_visible = true;
     }
 
     fn close_annotate(&mut self) {
+        self.undo_active.store(false, Ordering::Release);
+        self.annotate.open = false;
+        self.annotate_entry_serial = 0;
         self.close_note_editor();
         if self.annotate.cancel_editing() {
+            self.sync_pin_visual_count();
             self.rebuild_composition();
         }
-        self.annotate.open = false;
         let (Some(base_layout), Some(open_frame)) = (self.annotate_base_layout.take(), self.annotate_open_frame.take()) else {
             return;
         };
@@ -663,15 +877,17 @@ impl CutoutState {
         }
         let Some(layout) = self.layout else { return };
         let Some(overlay) = self.overlay_handle() else { return };
+        self.undo_active.store(false, Ordering::Release);
         let frame_rect = native::window_rect_under_cursor().unwrap_or(layout.frame_rect);
         let (scale_x, scale_y) = layout.monitor.scale();
         let (field_x, field_y, field_width, field_height) = annotate::field_rect(layout);
-        let field = RectPx {
+        let mut field = RectPx {
             left: frame_rect.left.saturating_add((field_x * scale_x).round() as i32),
             top: frame_rect.top.saturating_add((field_y * scale_y).round() as i32),
             right: frame_rect.left.saturating_add(((field_x + field_width) * scale_x).ceil() as i32),
             bottom: frame_rect.top.saturating_add(((field_y + field_height) * scale_y).ceil() as i32),
         };
+        field.bottom = field.top.saturating_add(points_to_pixels(104.0, scale_y));
 
         let editor_slot = Arc::clone(&self.note_editor);
         let commit_handle = overlay.clone();
@@ -681,6 +897,7 @@ impl CutoutState {
                 state.annotate.committed_overall(note);
                 state.rebuild_composition();
                 state.resize_annotation_panel();
+                state.sync_undo_active();
             });
         };
         let editor_slot = Arc::clone(&self.note_editor);
@@ -692,23 +909,29 @@ impl CutoutState {
                     state.rebuild_composition();
                     state.resize_annotation_panel();
                 }
+                state.sync_undo_active();
             });
         };
 
         match native::open_note_editor(
             field,
             self.annotate.overall_note.clone(),
-            annotate::panel_scale(layout.frame_size.0),
             scale_x,
             scale_y,
+            None,
             on_commit,
             on_cancel,
+            None,
         ) {
             Ok(editor) => {
                 *self.note_editor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(editor);
                 self.annotate.begin_overall_edit();
+                self.sync_undo_active();
             }
-            Err(error) => eprintln!("Peel: could not open overall note editor: {error}"),
+            Err(error) => {
+                self.sync_undo_active();
+                eprintln!("Peel: could not open overall note editor: {error}");
+            }
         }
     }
 
@@ -722,49 +945,81 @@ impl CutoutState {
         let Some(field) = self.pin_editor_rect(layout, frame_rect, index) else { return };
         let (scale_x, scale_y) = layout.monitor.scale();
         let initial_note = self.annotate.pins[index].note.clone();
+        self.undo_active.store(false, Ordering::Release);
 
         let editor_slot = Arc::clone(&self.note_editor);
         let commit_handle = overlay.clone();
         let on_commit = move |note: String| {
+            let has_note = !note.trim().is_empty();
             editor_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
             commit_handle.update(move |state, _| {
-                state.annotate.committed_pin(index, note);
+                if !is_new && !has_note {
+                    state.delete_pin_with_effect(index);
+                } else {
+                    state.annotate.committed_pin(index, note, is_new);
+                    if has_note {
+                        state.trigger_pin_note_saved(index);
+                    }
+                }
+                state.sync_pin_visual_count();
                 state.rebuild_composition();
                 state.resize_annotation_panel();
+                state.sync_undo_active();
             });
         };
         let editor_slot = Arc::clone(&self.note_editor);
-        let cancel_handle = overlay;
+        let cancel_handle = overlay.clone();
         let on_cancel = move || {
             editor_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            cancel_handle.update(|state, _| {
+            cancel_handle.update(move |state, _| {
                 if state.annotate.cancel_editing() {
+                    if is_new {
+                        state.sync_pin_visual_count();
+                    }
                     state.rebuild_composition();
                     state.resize_annotation_panel();
                 }
+                state.sync_undo_active();
             });
         };
+
+        let editor_slot = Arc::clone(&self.note_editor);
+        let delete_handle = overlay.clone();
+        let on_delete: native::NoteDelete = Arc::new(move || {
+            editor_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            delete_handle.update(move |state, _| {
+                if state.delete_pin_with_effect(index) {
+                    state.rebuild_composition();
+                    state.resize_annotation_panel();
+                }
+                state.sync_undo_active();
+            });
+        });
 
         match native::open_note_editor(
             field,
             initial_note,
-            annotate::panel_scale(layout.frame_size.0),
             scale_x,
             scale_y,
+            Some(index + 1),
             on_commit,
             on_cancel,
+            Some(on_delete),
         ) {
             Ok(editor) => {
                 *self.note_editor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(editor);
                 self.annotate.begin_pin_edit(index, is_new);
+                self.sync_undo_active();
             }
             Err(error) => {
                 eprintln!("Peel: could not open pin note editor: {error}");
                 if is_new {
-                    self.annotate.pins.remove(index);
+                    self.annotate.discard_added_pin(index);
+                    self.sync_pin_visual_count();
                     self.rebuild_composition();
                     self.resize_annotation_panel();
                 }
+                self.sync_undo_active();
             }
         }
     }
@@ -780,8 +1035,8 @@ impl CutoutState {
         );
         let anchor_x = frame.left.saturating_add((point_x * scale_x).round() as i32);
         let anchor_y = frame.top.saturating_add((point_y * scale_y).round() as i32);
-        let width = points_to_pixels(220.0, scale_x).min(layout.monitor.width);
-        let height = points_to_pixels(34.0, scale_y).min(layout.monitor.height);
+        let width = points_to_pixels(300.0, scale_x).min(layout.monitor.width);
+        let height = points_to_pixels(104.0, scale_y).min(layout.monitor.height);
         let gap = points_to_pixels(10.0, scale_x);
         let preferred_left = if anchor_x.saturating_add(gap).saturating_add(width) <= layout.monitor.bounds().right {
             anchor_x.saturating_add(gap)
@@ -810,11 +1065,131 @@ impl CutoutState {
         }
         let source_x = (((local_x - left) / width) * source_width as f32).floor().clamp(0.0, source_width.saturating_sub(1) as f32) as u32;
         let source_y = (((local_y - top) / height) * source_height as f32).floor().clamp(0.0, source_height.saturating_sub(1) as f32) as u32;
-        let index = self.annotate.pins.len();
-        self.annotate.pins.push(annotate::Pin { x: source_x, y: source_y, note: String::new() });
+        let index = self.annotate.add_pin(annotate::Pin { x: source_x, y: source_y, note: String::new() });
+        let visual = self.new_pin_visual(true);
+        self.pin_visuals.push(visual);
         self.rebuild_composition();
         self.resize_annotation_panel();
         self.open_pin_note(index, true, tx);
+    }
+
+    pub(crate) fn handle_annotation_pointer(&mut self, cursor: Point, left_down: bool, tx: &mut Tx) -> bool {
+        let pressed = left_down && !self.pointer_left_down;
+        let released = !left_down && self.pointer_left_down;
+        self.pointer_left_down = left_down;
+
+        if let Some(mut drag) = self.pin_drag.take() {
+            let cursor_dx = i64::from(cursor.x) - i64::from(drag.last_cursor.x);
+            let cursor_dy = i64::from(cursor.y) - i64::from(drag.last_cursor.y);
+            if cursor_dx != 0 || cursor_dy != 0 {
+                let length = ((cursor_dx * cursor_dx + cursor_dy * cursor_dy) as f64).sqrt() as f32;
+                if length > 0.0 {
+                    drag.heading = (cursor_dx as f32 / length, cursor_dy as f32 / length);
+                }
+            }
+            drag.last_cursor = cursor;
+            let dx = i64::from(cursor.x) - i64::from(drag.origin.x);
+            let dy = i64::from(cursor.y) - i64::from(drag.origin.y);
+            let crossed_drag_threshold = !drag.moved && dx * dx + dy * dy >= 16;
+            if crossed_drag_threshold {
+                drag.moved = true;
+            }
+            let mut preview_changed = crossed_drag_threshold;
+            if drag.moved {
+                if let Some(layout) = self.layout {
+                    if let Some(position) = self.source_position_at_cursor(layout, drag.frame, cursor) {
+                        preview_changed |= drag.preview != position;
+                        drag.preview = position;
+                    }
+                }
+            }
+            if left_down {
+                self.pin_drag = Some(drag);
+                return preview_changed;
+            }
+
+            if released {
+                if drag.moved {
+                    if self.annotate.move_pin(drag.index, drag.preview.0, drag.preview.1) {
+                        self.trigger_pin_moved(drag.index);
+                        self.rebuild_composition();
+                        return true;
+                    }
+                } else {
+                    self.open_pin_note(drag.index, false, tx);
+                }
+                return false;
+            }
+
+            self.pin_drag = Some(drag);
+            return false;
+        }
+
+        if pressed && self.annotate.open && !self.annotate.editing {
+            if let Some((index, frame)) = self.pin_at_screen_position(cursor) {
+                let pin = &self.annotate.pins[index];
+                self.pin_drag = Some(PinDrag {
+                    index,
+                    origin: cursor,
+                    last_cursor: cursor,
+                    preview: (pin.x, pin.y),
+                    frame,
+                    moved: false,
+                    heading: (1.0, 0.0),
+                });
+                return false;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn undo_annotations(&mut self) {
+        if self.annotate.undo() {
+            self.pin_drag = None;
+            self.reset_pin_visuals();
+            self.rebuild_composition();
+            self.resize_annotation_panel();
+        }
+    }
+
+    fn pin_at_screen_position(&self, cursor: Point) -> Option<(usize, RectPx)> {
+        let layout = self.layout?;
+        let (source_width, source_height) = self.image.as_ref()?.size();
+        let (left, top, width, height) = self.fitted_screenshot_rect(layout)?;
+        let frame = native::window_rect_under_cursor().unwrap_or(layout.frame_rect);
+        let (scale_x, scale_y) = layout.monitor.scale();
+        let radius_x = (magic::PIN_BADGE_SIZE * 0.5 + 4.0) * scale_x;
+        let radius_y = (magic::PIN_BADGE_SIZE * 0.5 + 4.0) * scale_y;
+
+        self.annotate.pins.iter().enumerate().find_map(|(index, pin)| {
+            let center_x = frame.left as f32
+                + (left + (pin.x.min(source_width.saturating_sub(1)) as f32 + 0.5)
+                    / source_width.max(1) as f32
+                    * width)
+                    * scale_x;
+            let center_y = frame.top as f32
+                + (top + (pin.y.min(source_height.saturating_sub(1)) as f32 + 0.5)
+                    / source_height.max(1) as f32
+                    * height)
+                    * scale_y;
+            let dx = (cursor.x as f32 - center_x) / radius_x.max(1.0);
+            let dy = (cursor.y as f32 - center_y) / radius_y.max(1.0);
+            (dx * dx + dy * dy <= 1.0).then_some((index, frame))
+        })
+    }
+
+    fn source_position_at_cursor(&self, layout: CutoutLayout, frame: RectPx, cursor: Point) -> Option<(u32, u32)> {
+        let (source_width, source_height) = self.image.as_ref()?.size();
+        let (left, top, width, height) = self.fitted_screenshot_rect(layout)?;
+        let (scale_x, scale_y) = layout.monitor.scale();
+        let local_x = (cursor.x - frame.left) as f32 / scale_x;
+        let local_y = (cursor.y - frame.top) as f32 / scale_y;
+        let x = ((local_x - left) / width).clamp(0.0, 1.0) * source_width as f32;
+        let y = ((local_y - top) / height).clamp(0.0, 1.0) * source_height as f32;
+        Some((
+            x.floor().min(source_width.saturating_sub(1) as f32) as u32,
+            y.floor().min(source_height.saturating_sub(1) as f32) as u32,
+        ))
     }
 
     fn resize_annotation_panel(&mut self) {
@@ -840,6 +1215,11 @@ impl CutoutState {
         if let Some(editor) = editor {
             native::close_note_editor(editor);
         }
+        self.sync_undo_active();
+    }
+
+    fn sync_undo_active(&self) {
+        self.undo_active.store(self.annotate.open && !self.annotate.editing, Ordering::Release);
     }
 
     fn set_feedback(&mut self, feedback: Option<Feedback>) {
@@ -850,6 +1230,7 @@ impl CutoutState {
     pub(crate) fn dismiss(&mut self) {
         self.close_note_editor();
         self.clear();
+        self.pointer_active.store(false, Ordering::Release);
         let handle = self
             .dismiss_handle
             .lock()
@@ -857,7 +1238,11 @@ impl CutoutState {
             .take();
         if let Some(handle) = handle {
             let visible = Arc::clone(&self.visible);
-            handle.after_hidden(move |_, _| visible.store(false, Ordering::Release));
+            let pointer_active = Arc::clone(&self.pointer_active);
+            handle.after_hidden(move |_, _| {
+                visible.store(false, Ordering::Release);
+                pointer_active.store(false, Ordering::Release);
+            });
             handle.set_input(OverlayInput::None);
             handle.hide();
         }
@@ -939,6 +1324,7 @@ pub fn view(state: &CutoutState, _cx: &mut Cx<CutoutState>) -> El {
         if let Some((left, top, width, height)) = state.fitted_screenshot_rect(layout) {
             let relative_left = left - layout.image_origin.0;
             let relative_top = top - layout.image_origin.1;
+            let relative_screenshot = (relative_left, relative_top, width, height);
             image_element = image_element.child(
                 el()
                     .key("peel-annotate-screenshot-hit")
@@ -948,17 +1334,74 @@ pub fn view(state: &CutoutState, _cx: &mut Cx<CutoutState>) -> El {
                     .cursor(Cursor::Crosshair)
                     .on_press(|state: &mut CutoutState, tx: &mut Tx| state.add_pin_at_cursor(tx)),
             );
-            if let Some((source_width, source_height)) = state.image.as_ref().map(Pixels::size) {
-                for (index, pin) in state.annotate.pins.iter().enumerate() {
-                    let center_x = relative_left
-                        + ((pin.x.min(source_width.saturating_sub(1)) as f32 + 0.5)
-                            / source_width.max(1) as f32)
-                            * width;
-                    let center_y = relative_top
-                        + ((pin.y.min(source_height.saturating_sub(1)) as f32 + 0.5)
-                            / source_height.max(1) as f32)
-                            * height;
-                    image_element = image_element.child(pin_badge(index + 1, center_x, center_y));
+            if layout.magic_enabled && state.annotate_entry_serial > 0 {
+                image_element = image_element.child(magic::annotate_entry_view(
+                    state.annotate_entry_serial,
+                    layout.image_size,
+                    relative_screenshot,
+                ));
+                let corner_radius = state.image.as_ref().map_or(0.0, |source| {
+                    let (source_width, _) = source.size();
+                    (state.settings.corners as f32 * width / source_width.max(1) as f32)
+                        .min(width.min(height) * 0.5)
+                });
+                image_element = image_element.child(magic::annotate_border_idle_view(
+                    state.annotate_entry_serial,
+                    layout.image_size,
+                    relative_screenshot,
+                    corner_radius,
+                ));
+            }
+            for index in 0..state.annotate.pins.len() {
+                if let (Some(center), Some(visual)) = (state.pin_center_in_image(index, layout), state.pin_visuals.get(index)) {
+                    let drag = state.pin_drag.as_ref().filter(|drag| drag.index == index && drag.moved);
+                    image_element = image_element.child(magic::pin_view(
+                        index + 1,
+                        visual.id,
+                        center,
+                        visual.place_serial,
+                        visual.note_save_serial,
+                        visual.move_serial,
+                        visual.previous_number,
+                        visual.number_serial,
+                        visual.entry_serial,
+                        index as f64 * 0.06,
+                        drag.is_some(),
+                        drag.map(|drag| drag.heading),
+                        layout.magic_enabled,
+                    ));
+                }
+            }
+            if let Some(deletion) = state.pin_deletion {
+                if let Some(center) = state.point_center_in_image(deletion.position, layout) {
+                    image_element = image_element.child(magic::pin_deletion_view(
+                        deletion.number,
+                        deletion.id,
+                        center,
+                        deletion.serial,
+                    ));
+                }
+            }
+        }
+    }
+    if layout.magic_enabled {
+        if let Some(copy_magic) = &state.copy_magic {
+            if let Some((left, top, width, height)) = state.fitted_screenshot_rect(layout) {
+                let relative_screenshot = (
+                    left - layout.image_origin.0,
+                    top - layout.image_origin.1,
+                    width,
+                    height,
+                );
+                image_element = image_element.child(magic::copy_sweep_view(
+                    copy_magic.serial,
+                    layout.image_size,
+                    relative_screenshot,
+                ));
+                for (index, position) in copy_magic.pin_positions.iter().copied().enumerate() {
+                    if let Some(center) = state.point_center_in_image(position, layout) {
+                        image_element = image_element.child(magic::copy_pin_flash(copy_magic.serial, index + 1, center));
+                    }
                 }
             }
         }
@@ -990,10 +1433,18 @@ pub fn view(state: &CutoutState, _cx: &mut Cx<CutoutState>) -> El {
         root = root.child(toolbar::view(state, layout.toolbar_origin, layout.toolbar_scale));
     }
     if state.annotate.open {
-        root.child(annotate::view(state, layout))
-    } else {
-        root
+        root = root.child(annotate::view(state, layout));
     }
+    if layout.magic_enabled {
+        if let Some(copy_magic) = &state.copy_magic {
+            let button_center = (
+                layout.toolbar_origin.0 + 72.0 * layout.toolbar_scale,
+                layout.toolbar_origin.1 + 24.0 * layout.toolbar_scale,
+            );
+            root = root.child(magic::copy_button_burst(copy_magic.serial, button_center, layout.toolbar_scale));
+        }
+    }
+    root
 }
 
 fn add_drag_regions(
@@ -1035,26 +1486,6 @@ fn add_drag_region(root: El, key: &'static str, x: f32, y: f32, width: f32, heig
             .window_drag()
             .cursor(Cursor::Grab),
     )
-}
-
-fn pin_badge(number: usize, center_x: f32, center_y: f32) -> El {
-    let size = PIN_BADGE_SIZE;
-    let label = format!("Pin {number}");
-    el()
-        .key(format!("peel-pin-{number}"))
-        .absolute(center_x - size * 0.5, center_y - size * 0.5)
-        .size(size, size)
-        .radius(size * 0.5)
-        .fill(Color { r: 1.0, g: 0.353, b: 0.122, a: 1.0 })
-        .border(3.0, Color::WHITE)
-        .hit()
-        .role("button")
-        .label(label)
-        .help(format!("Edit note for pin {number}"))
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut CutoutState, tx: &mut Tx| state.open_pin_note(number - 1, false, tx))
-        .center()
-        .child(text(number.to_string()).font(TextStyle::new(16.0, 750.0)).color(Color::WHITE))
 }
 
 fn close_button(origin: (f32, f32), size: (f32, f32)) -> El {

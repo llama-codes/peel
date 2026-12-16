@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use rune::{Beat, Color, Easing, El, LineCap, Sequence, Shadow, Shape, canvas, el};
+use rune::{Beat, Color, Cursor, Easing, El, LineCap, Sequence, Shadow, Shape, Spring, TextStyle, canvas, el, text};
 
 const PARTICLES: [Particle; 24] = [
     Particle::star(0.01, 0.05, 23.0, -0.76, -0.65, 8.0, 0.24, 0.56, 0.35, 0),
@@ -114,6 +114,661 @@ static STAR_SHAPES: LazyLock<[Shape; 4]> = LazyLock::new(|| {
             .fill_svg("M12 6L13.5 10.5L18 12L13.5 13.5L12 18L10.5 13.5L6 12L10.5 10.5Z", Color::WHITE)
     })
 });
+
+pub(crate) const PIN_BADGE_SIZE: f32 = 34.0;
+const PIN_VIEW_SIZE: f32 = 184.0;
+const PIN_BADGE_ORIGIN: f32 = (PIN_VIEW_SIZE - PIN_BADGE_SIZE) * 0.5;
+const PIN_RING_SIZE: f32 = 72.0;
+const PIN_PLACE_DURATION: f32 = 0.7;
+const PIN_PLACE_STEPS: usize = 32;
+
+static PIN_PLACE: LazyLock<[Beat; PIN_PLACE_STEPS]> = LazyLock::new(|| {
+    let spring = Spring::from_response(PIN_PLACE_DURATION, 0.72);
+    std::array::from_fn(|index| {
+        let progress = index as f32 / (PIN_PLACE_STEPS - 1) as f32;
+        let time = PIN_PLACE_DURATION * progress;
+        let scale = if index + 1 == PIN_PLACE_STEPS {
+            1.0
+        } else {
+            spring.sample(1.26, 0.0, 1.0, time).0
+        };
+        let opacity = (0.3 + progress * 4.8).min(1.0);
+        Beat::new(time as f64).opacity(opacity).scale(scale).easing(Easing::LINEAR)
+    })
+});
+
+const PIN_PLACE_RING: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.55),
+    Beat::new(0.08).opacity(1.0).scale(1.0).easing(Easing::EASE_OUT),
+    Beat::new(0.7).opacity(0.0).scale(2.35).easing(Easing::EASE_IN_OUT),
+];
+
+const PIN_MOVE_RING: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.72),
+    Beat::new(0.06).opacity(0.95).scale(1.0).easing(Easing::EASE_OUT),
+    Beat::new(0.7).opacity(0.0).scale(2.0).easing(Easing::EASE_IN_OUT),
+];
+
+const PIN_SPARKS: [(f32, f32, f32, usize); 14] = [
+    (-0.98, -0.18, 13.0, 1),
+    (-0.88, -0.48, 12.0, 2),
+    (-0.70, -0.72, 14.0, 1),
+    (-0.40, -0.91, 11.0, 2),
+    (-0.08, -0.99, 13.0, 1),
+    (0.28, -0.96, 12.0, 2),
+    (0.60, -0.80, 14.0, 1),
+    (0.86, -0.50, 12.0, 2),
+    (0.99, -0.12, 13.0, 1),
+    (0.92, 0.40, 11.0, 2),
+    (0.66, 0.75, 14.0, 1),
+    (0.32, 0.94, 12.0, 2),
+    (-0.12, 0.99, 13.0, 1),
+    (-0.68, 0.74, 12.0, 2),
+];
+
+static PIN_SPARK_TRACKS: LazyLock<[[Beat; 3]; PIN_SPARKS.len()]> = LazyLock::new(|| {
+    std::array::from_fn(|index| {
+        let (dx, dy, _, _) = PIN_SPARKS[index];
+        [
+            Beat::new(0.0).opacity(0.0).scale(0.2),
+            Beat::new(0.1)
+                .opacity(1.0)
+                .scale(1.15)
+                .translate(dx * 13.0, dy * 13.0)
+                .easing(Easing::EASE_OUT),
+            Beat::new(0.7)
+                .opacity(0.0)
+                .scale(0.12)
+                .translate(dx * 68.0, dy * 68.0)
+                .easing(Easing::EASE_IN_OUT),
+        ]
+    })
+});
+
+const PIN_FLASH: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.35),
+    Beat::new(0.035).opacity(1.0).scale(1.15).easing(Easing::EASE_OUT),
+    Beat::new(0.18).opacity(0.0).scale(1.9).easing(Easing::EASE_IN_OUT),
+];
+
+// Idle annotate motion stays in Rune's retained timelines; removing pin views
+// when annotate closes also stops these repeating tracks without state updates.
+const PIN_HALO: &[Beat] = &[
+    Beat::new(0.0).opacity(0.16).scale(0.9),
+    Beat::new(1.2).opacity(0.35).scale(1.18).easing(Easing::EASE_IN_OUT),
+    Beat::new(2.4).opacity(0.16).scale(0.9).easing(Easing::EASE_IN_OUT),
+];
+
+const ANNOTATE_BORDER_HALO: &[Beat] = &[
+    Beat::new(0.0).opacity(0.3),
+    Beat::new(1.2).opacity(0.8).easing(Easing::EASE_IN_OUT),
+    Beat::new(2.4).opacity(0.3).easing(Easing::EASE_IN_OUT),
+];
+
+const ANNOTATE_BORDER_SPARK_DIRECTIONS: [(f32, f32); 4] = [
+    (28.0, 0.0),
+    (0.0, 28.0),
+    (-28.0, 0.0),
+    (0.0, -28.0),
+];
+
+static ANNOTATE_BORDER_SPARK_TRACKS: LazyLock<[[Beat; 4]; 4]> = LazyLock::new(|| {
+    std::array::from_fn(|index| {
+        let (dx, dy) = ANNOTATE_BORDER_SPARK_DIRECTIONS[index];
+        [
+            Beat::new(0.0).opacity(0.0).scale(0.4),
+            Beat::new(0.25)
+                .opacity(0.62)
+                .scale(0.9)
+                .translate(dx * 0.25, dy * 0.25)
+                .easing(Easing::EASE_OUT),
+            Beat::new(0.95)
+                .opacity(0.34)
+                .scale(0.72)
+                .translate(dx * 0.72, dy * 0.72)
+                .easing(Easing::LINEAR),
+            Beat::new(1.5)
+                .opacity(0.0)
+                .scale(0.35)
+                .translate(dx, dy)
+                .easing(Easing::EASE_IN_OUT),
+        ]
+    })
+});
+
+const PIN_AMBIENT_SPARK_A: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.45),
+    Beat::new(0.22).opacity(0.72).scale(0.9).translate(8.0, -7.0).easing(Easing::EASE_OUT),
+    Beat::new(0.62).opacity(0.0).scale(0.4).translate(15.0, -13.0).easing(Easing::EASE_IN_OUT),
+    Beat::new(2.4).opacity(0.0).scale(0.45),
+];
+
+const PIN_AMBIENT_SPARK_B: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.45),
+    Beat::new(0.22).opacity(0.68).scale(0.85).translate(-7.0, -8.0).easing(Easing::EASE_OUT),
+    Beat::new(0.62).opacity(0.0).scale(0.4).translate(-13.0, -15.0).easing(Easing::EASE_IN_OUT),
+    Beat::new(2.4).opacity(0.0).scale(0.45),
+];
+
+const PIN_AMBIENT_SPARK_C: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.45),
+    Beat::new(0.22).opacity(0.7).scale(0.9).translate(7.0, 8.0).easing(Easing::EASE_OUT),
+    Beat::new(0.62).opacity(0.0).scale(0.4).translate(14.0, 14.0).easing(Easing::EASE_IN_OUT),
+    Beat::new(2.4).opacity(0.0).scale(0.45),
+];
+
+const PIN_AMBIENT_SPARK_TRACKS: [&[Beat]; 3] = [
+    PIN_AMBIENT_SPARK_A,
+    PIN_AMBIENT_SPARK_B,
+    PIN_AMBIENT_SPARK_C,
+];
+const PIN_AMBIENT_SPARK_POSITIONS: [(f32, f32); 3] = [(-27.0, -12.0), (24.0, -18.0), (8.0, 28.0)];
+
+const PIN_NOTE_GLINT: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.3),
+    Beat::new(0.04).opacity(1.0).scale(1.0).easing(Easing::EASE_OUT),
+    Beat::new(0.3).opacity(0.0).scale(0.3).easing(Easing::EASE_IN_OUT),
+];
+
+const PIN_NOTE_RING: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.6),
+    Beat::new(0.08).opacity(1.0).scale(1.0).easing(Easing::EASE_OUT),
+    Beat::new(0.7).opacity(0.0).scale(1.85).easing(Easing::EASE_IN_OUT),
+];
+
+const PIN_ENTER: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.55),
+    Beat::new(0.19).opacity(1.0).scale(1.18).easing(Easing::EASE_OUT),
+    Beat::new(0.4).opacity(1.0).scale(1.0).easing(Easing::EASE_IN_OUT),
+];
+
+const PIN_COPY_FLASH: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.7),
+    Beat::new(0.07).opacity(1.0).scale(1.22).easing(Easing::EASE_OUT),
+    Beat::new(0.3).opacity(0.0).scale(1.75).easing(Easing::EASE_IN_OUT),
+];
+
+const PIN_NUMBER_OUT: &[Beat] = &[
+    Beat::new(0.0).opacity(1.0).translate(0.0, 0.0),
+    Beat::new(0.22).opacity(0.0).translate(0.0, -7.0).easing(Easing::EASE_IN_OUT),
+];
+
+const PIN_NUMBER_IN: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).translate(0.0, 7.0),
+    Beat::new(0.22).opacity(1.0).translate(0.0, 0.0).easing(Easing::EASE_OUT),
+];
+
+const PIN_DELETE_BADGE: &[Beat] = &[
+    Beat::new(0.0).opacity(1.0).scale(1.0),
+    Beat::new(0.22).opacity(0.9).scale(0.85).easing(Easing::EASE_IN),
+    Beat::new(0.7).opacity(0.0).scale(0.12).easing(Easing::EASE_IN_OUT),
+];
+
+const ENTRY_EDGE: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0),
+    Beat::new(0.08).opacity(0.95).easing(Easing::EASE_OUT),
+    Beat::new(0.58).opacity(0.0).easing(Easing::EASE_IN_OUT),
+];
+
+const LIGHT_SWEEP_SEGMENT: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0),
+    Beat::new(0.04).opacity(1.0).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.1).opacity(0.0).easing(Easing::EASE_IN_OUT),
+];
+
+const PIN_DRAG_SHADOW: Shadow = Shadow {
+    x: 0.0,
+    y: 7.0,
+    blur: 18.0,
+    spread: 0.0,
+    color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.42 },
+    inset: false,
+};
+
+pub(crate) fn pin_view(
+    number: usize,
+    visual_id: u64,
+    center: (f32, f32),
+    place_serial: Option<u64>,
+    note_save_serial: u64,
+    move_serial: u64,
+    previous_number: Option<usize>,
+    number_serial: u64,
+    entry_serial: u64,
+    entry_delay: f64,
+    dragging: bool,
+    drag_heading: Option<(f32, f32)>,
+    animations_enabled: bool,
+) -> El {
+    let origin = (center.0 - PIN_VIEW_SIZE * 0.5, center.1 - PIN_VIEW_SIZE * 0.5);
+    let mut view = el()
+        .key(format!("peel-pin-view-{visual_id}-{entry_serial}"))
+        .absolute(origin.0, origin.1)
+        .size(PIN_VIEW_SIZE, PIN_VIEW_SIZE);
+
+    if animations_enabled {
+        if entry_serial > 0 {
+            view = view.sequence(Sequence::new(PIN_ENTER).delay(entry_delay));
+        }
+        view = view.child(pin_halo(visual_id));
+        for index in 0..PIN_AMBIENT_SPARK_TRACKS.len() {
+            view = view.child(pin_ambient_spark(visual_id, index));
+        }
+        if let Some(serial) = place_serial {
+            view = view
+                .child(pin_ring(visual_id, serial, 0, RIMS[1], PIN_PLACE_RING, PIN_RING_SIZE, 0.0))
+                .child(pin_ring(visual_id, serial, 1, RIMS[2], PIN_PLACE_RING, PIN_RING_SIZE, 0.12))
+                .child(pin_flash(visual_id, serial));
+            for index in 0..PIN_SPARKS.len() {
+                view = view.child(pin_spark(visual_id, serial, index, false, index as f64 * 0.006));
+            }
+        }
+        if move_serial > 0 {
+            view = view.child(pin_ring(visual_id, move_serial, 2, RIMS[2], PIN_MOVE_RING, PIN_RING_SIZE, 0.0));
+        }
+        if dragging {
+            if let Some(heading) = drag_heading {
+                view = view.child(pin_comet_trail(visual_id, heading));
+            }
+        }
+    }
+
+    let mut badge = pin_badge(number, visual_id, place_serial.unwrap_or(0), previous_number, number_serial, true);
+    if animations_enabled {
+        if place_serial.is_some() {
+            badge = badge.sequence(Sequence::new(&*PIN_PLACE));
+        }
+        if dragging {
+            badge = el()
+                .key(format!("peel-pin-drag-lift-{visual_id}"))
+                .absolute(PIN_BADGE_ORIGIN, PIN_BADGE_ORIGIN - 3.0)
+                .size(PIN_BADGE_SIZE, PIN_BADGE_SIZE)
+                .radius(PIN_BADGE_SIZE * 0.5)
+                .scale(1.07)
+                .box_shadow(PIN_DRAG_SHADOW)
+                .child(badge.absolute(0.0, 0.0));
+        }
+    }
+    view = view.child(badge);
+
+    if animations_enabled && note_save_serial > 0 {
+        view = view.child(pin_ring(
+            visual_id,
+            note_save_serial,
+            3,
+            COLORS[3],
+            PIN_NOTE_RING,
+            PIN_RING_SIZE,
+            0.0,
+        ));
+        for (index, (x, y)) in [(92.0, 58.0), (126.0, 92.0), (92.0, 126.0), (58.0, 92.0)].into_iter().enumerate() {
+            let size = 12.0;
+            view = view.child(
+                el().key(format!("peel-pin-note-glint-{visual_id}-{note_save_serial}-{index}"))
+                    .absolute(x - size * 0.5, y - size * 0.5)
+                    .size(size, size)
+                    .box_shadow(glow(RIMS[3].alpha(0.95), 10.0))
+                    .sequence(Sequence::new(PIN_NOTE_GLINT).delay(index as f64 * 0.11))
+                    .child(canvas(STAR_SHAPES[3].clone()).size(size, size)),
+            );
+        }
+        for (index, (x, y)) in [
+            (92.0, 46.0),
+            (124.0, 60.0),
+            (138.0, 92.0),
+            (124.0, 124.0),
+            (92.0, 138.0),
+            (60.0, 124.0),
+            (46.0, 92.0),
+            (60.0, 60.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let size = 8.0;
+            view = view.child(
+                el().key(format!("peel-pin-note-ring-star-{visual_id}-{note_save_serial}-{index}"))
+                    .absolute(x - size * 0.5, y - size * 0.5)
+                    .size(size, size)
+                    .box_shadow(glow(RIMS[3].alpha(0.85), 8.0))
+                    .sequence(Sequence::new(PIN_NOTE_GLINT).delay(0.08 + index as f64 * 0.055))
+                    .child(canvas(STAR_SHAPES[3].clone()).size(size, size)),
+            );
+        }
+    }
+
+    view
+}
+
+pub(crate) fn pin_deletion_view(number: usize, visual_id: u64, center: (f32, f32), serial: u64) -> El {
+    let origin = (center.0 - PIN_VIEW_SIZE * 0.5, center.1 - PIN_VIEW_SIZE * 0.5);
+    let badge = pin_badge(number, visual_id, serial, None, 0, false)
+        .sequence(Sequence::new(PIN_DELETE_BADGE));
+    let mut view = el()
+        .key(format!("peel-pin-deletion-{visual_id}-{serial}"))
+        .absolute(origin.0, origin.1)
+        .size(PIN_VIEW_SIZE, PIN_VIEW_SIZE)
+        .child(badge);
+    for index in 0..PIN_SPARKS.len() {
+        view = view.child(pin_spark(visual_id, serial, index, true, index as f64 * 0.01));
+    }
+    view
+}
+
+pub(crate) fn annotate_entry_view(
+    serial: u64,
+    image_size: (f32, f32),
+    screenshot: (f32, f32, f32, f32),
+) -> El {
+    let mut view = el()
+        .key(format!("peel-annotate-entry-{serial}"))
+        .absolute(0.0, 0.0)
+        .size(image_size.0, image_size.1);
+    for (index, strip) in edge_strips(screenshot, 0.0, 3.0).into_iter().enumerate() {
+        view = view.child(
+            glow_strip(format!("peel-annotate-entry-edge-{serial}-{index}"), strip, COLORS[1], RIMS[1], 16.0)
+                .sequence(Sequence::new(ENTRY_EDGE)),
+        );
+    }
+    view.child(light_sweep_view(
+        format!("peel-annotate-entry-sweep-{serial}"),
+        image_size,
+        screenshot,
+    ))
+}
+
+pub(crate) fn annotate_border_idle_view(
+    serial: u64,
+    image_size: (f32, f32),
+    screenshot: (f32, f32, f32, f32),
+    corner_radius: f32,
+) -> El {
+    let (left, top, width, height) = screenshot;
+    let mut view = el()
+        .key(format!("peel-annotate-border-idle-{serial}"))
+        .absolute(0.0, 0.0)
+        .size(image_size.0, image_size.1);
+    for (layer, (color_index, delay)) in [(1usize, 0.0), (2usize, 1.2)].into_iter().enumerate() {
+        for (index, strip) in edge_strips(screenshot, corner_radius, 3.0).into_iter().enumerate() {
+            view = view.child(
+                glow_strip(
+                    format!("peel-annotate-border-{serial}-{layer}-{index}"),
+                    strip,
+                    COLORS[color_index].alpha(0.85),
+                    RIMS[color_index],
+                    22.0,
+                )
+                .sequence(Sequence::new(ANNOTATE_BORDER_HALO).delay(delay).repeating()),
+            );
+        }
+    }
+
+    let sparkle_size = 16.0;
+    let sparkle_positions = [
+        (left + width * 0.5 - sparkle_size * 0.5, top - sparkle_size * 0.5),
+        (left + width - sparkle_size * 0.5, top + height * 0.5 - sparkle_size * 0.5),
+        (left + width * 0.5 - sparkle_size * 0.5, top + height - sparkle_size * 0.5),
+        (left - sparkle_size * 0.5, top + height * 0.5 - sparkle_size * 0.5),
+    ];
+    for (index, (x, y)) in sparkle_positions.into_iter().enumerate() {
+        let color_index = if index % 2 == 0 { 1 } else { 2 };
+        view = view.child(
+            el().key(format!("peel-annotate-border-spark-{serial}-{index}"))
+                .absolute(x, y)
+                .size(sparkle_size, sparkle_size)
+                .radius(sparkle_size * 0.5)
+                .box_shadow(glow(RIMS[color_index].alpha(0.74), 7.0))
+                .sequence(
+                    Sequence::new(&ANNOTATE_BORDER_SPARK_TRACKS[index])
+                        .delay(index as f64 * 0.6)
+                        .repeating(),
+                )
+                .child(canvas(STAR_SHAPES[color_index].clone()).size(sparkle_size, sparkle_size)),
+        );
+    }
+
+    view
+}
+
+fn edge_strips(rect: (f32, f32, f32, f32), corner_radius: f32, thickness: f32) -> [(f32, f32, f32, f32); 4] {
+    let (left, top, width, height) = rect;
+    let inset = corner_radius.max(0.0).min(width * 0.5).min(height * 0.5);
+    let half = thickness * 0.5;
+    [
+        (left + inset, top - half, (width - inset * 2.0).max(0.1), thickness),
+        (left + inset, top + height - half, (width - inset * 2.0).max(0.1), thickness),
+        (left - half, top + inset, thickness, (height - inset * 2.0).max(0.1)),
+        (left + width - half, top + inset, thickness, (height - inset * 2.0).max(0.1)),
+    ]
+}
+
+fn glow_strip(key: String, strip: (f32, f32, f32, f32), fill: Color, rim: Color, blur: f32) -> El {
+    let (x, y, width, height) = strip;
+    el().key(key)
+        .absolute(x, y)
+        .size(width, height)
+        .radius(width.min(height) * 0.5)
+        .fill(fill)
+        .box_shadow(glow(rim, blur))
+}
+
+pub(crate) fn copy_sweep_view(
+    serial: u64,
+    image_size: (f32, f32),
+    screenshot: (f32, f32, f32, f32),
+) -> El {
+    light_sweep_view(format!("peel-copy-sweep-{serial}"), image_size, screenshot)
+}
+
+pub(crate) fn copy_pin_flash(serial: u64, number: usize, center: (f32, f32)) -> El {
+    let delay = number.saturating_sub(1) as f64 * 0.24;
+    let ring_size = PIN_BADGE_SIZE + 8.0;
+    let star_size = 24.0;
+    el().key(format!("peel-copy-pin-flash-{serial}-{number}"))
+        .absolute(center.0 - ring_size * 0.5, center.1 - ring_size * 0.5)
+        .size(ring_size, ring_size)
+        .radius(ring_size * 0.5)
+        .border(3.0, COLORS[3])
+        .box_shadow(glow(RIMS[3].alpha(0.95), 18.0))
+        .sequence(Sequence::new(PIN_COPY_FLASH).delay(delay))
+        .child(
+            el().absolute(ring_size * 0.5 - star_size * 0.5, ring_size * 0.5 - star_size * 0.5)
+                .size(star_size, star_size)
+                .box_shadow(glow(RIMS[3].alpha(0.9), 12.0))
+                .child(canvas(STAR_SHAPES[3].clone()).size(star_size, star_size)),
+        )
+}
+
+pub(crate) fn copy_button_burst(serial: u64, center: (f32, f32), scale: f32) -> El {
+    let size = 144.0 * scale;
+    let local_center = size * 0.5;
+    let mut burst = el()
+        .key(format!("peel-copy-button-burst-{serial}"))
+        .absolute(center.0 - local_center, center.1 - local_center)
+        .size(size, size);
+    for (index, (_, _, base_size, color_index)) in PIN_SPARKS.iter().copied().enumerate() {
+        let star_size = base_size * 0.85 * scale;
+        burst = burst.child(
+            el().key(format!("peel-copy-button-star-{serial}-{index}"))
+                .absolute(local_center - star_size * 0.5, local_center - star_size * 0.5)
+                .size(star_size, star_size)
+                .box_shadow(glow(RIMS[color_index].alpha(0.9), star_size * 1.2))
+                .sequence(Sequence::new(&PIN_SPARK_TRACKS[index]).delay(index as f64 * 0.006))
+                .child(canvas(STAR_SHAPES[color_index].clone()).size(star_size, star_size)),
+        );
+    }
+    burst
+}
+
+fn light_sweep_view(
+    key: String,
+    image_size: (f32, f32),
+    screenshot: (f32, f32, f32, f32),
+) -> El {
+    const SEGMENTS: usize = 64;
+    let mut sweep = el().key(key.clone()).absolute(0.0, 0.0).size(image_size.0, image_size.1);
+    let segment_width = screenshot.2 / SEGMENTS as f32;
+    for index in 0..SEGMENTS {
+        let width = if index + 1 == SEGMENTS {
+            screenshot.2 - segment_width * index as f32
+        } else {
+            segment_width
+        };
+        sweep = sweep.child(
+            el().key(format!("{key}-segment-{index}"))
+                .absolute(screenshot.0 + segment_width * index as f32, screenshot.1)
+                .size(width, screenshot.3)
+                .fill(Color { r: 0.86, g: 0.8, b: 1.0, a: 0.2 })
+                .sequence(Sequence::new(LIGHT_SWEEP_SEGMENT).delay(index as f64 * 0.009)),
+        );
+    }
+    sweep
+}
+
+fn pin_ring(
+    visual_id: u64,
+    serial: u64,
+    ring: usize,
+    color: Color,
+    track: &'static [Beat],
+    size: f32,
+    delay: f64,
+) -> El {
+    el().key(format!("peel-pin-ring-{visual_id}-{serial}-{ring}"))
+        .absolute(PIN_VIEW_SIZE * 0.5 - size * 0.5, PIN_VIEW_SIZE * 0.5 - size * 0.5)
+        .size(size, size)
+        .radius(size * 0.5)
+        .border(3.0, color)
+        .box_shadow(glow(color.alpha(0.95), 16.0))
+        .sequence(Sequence::new(track).delay(delay))
+}
+
+fn pin_spark(visual_id: u64, serial: u64, index: usize, puff: bool, delay: f64) -> El {
+    let (_, _, base_size, color_index) = PIN_SPARKS[index];
+    let size = if puff { base_size * 1.38 } else { base_size * 1.2 };
+    el().key(format!("peel-pin-spark-{visual_id}-{serial}-{index}-{puff}"))
+        .absolute(PIN_VIEW_SIZE * 0.5 - size * 0.5, PIN_VIEW_SIZE * 0.5 - size * 0.5)
+        .size(size, size)
+        .box_shadow(glow(RIMS[color_index].alpha(0.9), size * 1.25))
+        .sequence(Sequence::new(&PIN_SPARK_TRACKS[index]).delay(delay))
+        .child(canvas(STAR_SHAPES[color_index].clone()).size(size, size))
+}
+
+fn pin_flash(visual_id: u64, serial: u64) -> El {
+    let size = 38.0;
+    el().key(format!("peel-pin-flash-{visual_id}-{serial}"))
+        .absolute(PIN_VIEW_SIZE * 0.5 - size * 0.5, PIN_VIEW_SIZE * 0.5 - size * 0.5)
+        .size(size, size)
+        .box_shadow(glow(COLORS[0], 22.0))
+        .sequence(Sequence::new(PIN_FLASH))
+        .child(canvas(STAR_SHAPES[0].clone()).size(size, size))
+}
+
+fn pin_halo(visual_id: u64) -> El {
+    let size = PIN_BADGE_SIZE + 18.0;
+    el().key(format!("peel-pin-halo-{visual_id}"))
+        .absolute(PIN_VIEW_SIZE * 0.5 - size * 0.5, PIN_VIEW_SIZE * 0.5 - size * 0.5)
+        .size(size, size)
+        .radius(size * 0.5)
+        .border(2.0, RIMS[1].alpha(0.55))
+        .box_shadow(glow(RIMS[1].alpha(0.36), 12.0))
+        .sequence(Sequence::new(PIN_HALO).repeating())
+}
+
+fn pin_ambient_spark(visual_id: u64, index: usize) -> El {
+    let (x, y) = PIN_AMBIENT_SPARK_POSITIONS[index];
+    let color_index = if index == 1 { 2 } else { 1 };
+    let size = 8.0;
+    el().key(format!("peel-pin-ambient-spark-{visual_id}-{index}"))
+        .absolute(PIN_VIEW_SIZE * 0.5 + x - size * 0.5, PIN_VIEW_SIZE * 0.5 + y - size * 0.5)
+        .size(size, size)
+        .box_shadow(glow(RIMS[color_index].alpha(0.7), 8.0))
+        .sequence(Sequence::new(PIN_AMBIENT_SPARK_TRACKS[index]).delay(index as f64 * 0.8).repeating())
+        .child(canvas(STAR_SHAPES[color_index].clone()).size(size, size))
+}
+
+fn pin_comet_trail(visual_id: u64, heading: (f32, f32)) -> El {
+    let center = PIN_VIEW_SIZE * 0.5;
+    let angle = heading.1.atan2(heading.0);
+    let length = 48.0;
+    let trail_center = (
+        center - heading.0 * (PIN_BADGE_SIZE * 0.5 + length * 0.5 - 2.0),
+        center - heading.1 * (PIN_BADGE_SIZE * 0.5 + length * 0.5 - 2.0),
+    );
+    let mut trail = el()
+        .key(format!("peel-pin-drag-comet-{visual_id}"))
+        .absolute(0.0, 0.0)
+        .size(PIN_VIEW_SIZE, PIN_VIEW_SIZE)
+        .child(
+            el().absolute(trail_center.0 - length * 0.5, trail_center.1 - 2.0)
+                .size(length, 4.0)
+                .radius(2.0)
+                .rotate(angle)
+                .fill(COLORS[2])
+                .box_shadow(glow(RIMS[2].alpha(0.95), 10.0)),
+        );
+    for index in (0..5).rev() {
+        let distance = PIN_BADGE_SIZE * 0.5 + 7.0 + index as f32 * 8.0;
+        let size = 16.0 - index as f32 * 1.8;
+        let opacity = 1.0 - index as f32 * 0.16;
+        let color_index = if index % 2 == 0 { 1 } else { 2 };
+        let x = center - heading.0 * distance;
+        let y = center - heading.1 * distance;
+        trail = trail.child(
+            el().key(format!("peel-pin-drag-comet-star-{visual_id}-{index}"))
+                .absolute(x - size * 0.5, y - size * 0.5)
+                .size(size, size)
+                .rotate(angle)
+                .opacity(opacity)
+                .box_shadow(glow(RIMS[color_index].alpha(opacity), size * 0.9))
+                .child(canvas(STAR_SHAPES[color_index].clone()).size(size, size)),
+        );
+    }
+    trail
+}
+
+fn pin_badge(
+    number: usize,
+    visual_id: u64,
+    place_serial: u64,
+    previous_number: Option<usize>,
+    number_serial: u64,
+    interactive: bool,
+) -> El {
+    let mut badge = el()
+        .key(format!("peel-pin-{visual_id}-{place_serial}"))
+        .absolute(PIN_BADGE_ORIGIN, PIN_BADGE_ORIGIN)
+        .size(PIN_BADGE_SIZE, PIN_BADGE_SIZE)
+        .radius(PIN_BADGE_SIZE * 0.5)
+        .fill(Color { r: 1.0, g: 0.353, b: 0.122, a: 1.0 })
+        .border(3.0, Color::WHITE);
+    if interactive {
+        badge = badge
+            .hit()
+            .role("button")
+            .label(format!("Pin {number}"))
+            .help(format!("Drag to move or click to edit pin {number}"))
+            .cursor(Cursor::Pointer);
+    }
+    let label = if let Some(previous_number) = previous_number {
+        let old = pin_number(previous_number, visual_id, number_serial, "out")
+            .sequence(Sequence::new(PIN_NUMBER_OUT));
+        let new = pin_number(number, visual_id, number_serial, "in")
+            .sequence(Sequence::new(PIN_NUMBER_IN));
+        el().size(PIN_BADGE_SIZE, PIN_BADGE_SIZE).child(old).child(new)
+    } else {
+        pin_number(number, visual_id, number_serial, "current")
+    };
+    badge.center().child(label)
+}
+
+fn pin_number(number: usize, visual_id: u64, serial: u64, phase: &str) -> El {
+    el().key(format!("peel-pin-number-{visual_id}-{serial}-{phase}"))
+        .absolute(0.0, 0.0)
+        .size(PIN_BADGE_SIZE, PIN_BADGE_SIZE)
+        .center()
+        .child(text(number.to_string()).font(TextStyle::new(16.0, 750.0)).color(Color::WHITE))
+}
 
 const COMET_MARGIN: f32 = 26.0;
 const COMET_TRAVEL: f32 = 0.7;

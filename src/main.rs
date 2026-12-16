@@ -61,6 +61,8 @@ struct CaptureController {
     app: AppHandle<()>,
     stop: Arc<AtomicBool>,
     capture_active: Arc<AtomicBool>,
+    pointer_active: Arc<AtomicBool>,
+    undo_active: Arc<AtomicBool>,
 }
 
 impl CaptureController {
@@ -151,7 +153,11 @@ impl CaptureController {
 
     fn handle_input(self: &Arc<Self>, input: InputSample) {
         let mut active = lock(&self.active);
-        let Some(session) = active.as_mut() else { return };
+        let Some(session) = active.as_mut() else {
+            drop(active);
+            self.handle_cutout_pointer(input);
+            return;
+        };
         let overlay_index = session.overlay_index;
         let overlay = &self.overlays[overlay_index];
         let bounds = session.capture.monitor.bounds();
@@ -253,7 +259,36 @@ impl CaptureController {
         }
     }
 
+    fn handle_cutout_pointer(&self, input: InputSample) {
+        for cutout in &self.cutouts {
+            if !cutout.visible.load(Ordering::Acquire) {
+                continue;
+            }
+            cutout.handle.update(move |state, tx| {
+                if state.handle_annotation_pointer(input.cursor, input.left_down, tx) {
+                    tx.instant();
+                }
+            });
+        }
+    }
+
+    fn undo_annotations(&self) {
+        if lock(&self.active).is_some() {
+            return;
+        }
+        for cutout in &self.cutouts {
+            if !cutout.visible.load(Ordering::Acquire) {
+                continue;
+            }
+            cutout.handle.update(|state, _| {
+                state.undo_annotations();
+            });
+        }
+    }
+
     fn hide_cutouts(&self) {
+        self.pointer_active.store(false, Ordering::Release);
+        self.undo_active.store(false, Ordering::Release);
         for cutout in &self.cutouts {
             close_note_editor(&cutout.note_editor);
             if cutout.visible.load(Ordering::Acquire) {
@@ -285,6 +320,8 @@ impl CaptureController {
         cutout.handle.update(move |state, _| {
             state.present(Pixels::from_rgba(width, height, rgba), layout);
         });
+        self.pointer_active.store(true, Ordering::Release);
+        self.undo_active.store(false, Ordering::Release);
         cutout.visible.store(true, Ordering::Release);
         cutout.handle.show();
     }
@@ -319,6 +356,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let available_monitors = monitors.clone();
 
     let mut app = App::new(AppSpec::new("Peel", (1.0, 1.0), || (), empty_view)).windowless();
+    let pointer_active = Arc::new(AtomicBool::new(false));
+    let undo_active = Arc::new(AtomicBool::new(false));
+    let cutout_capturable = std::env::var_os("PEEL_DEBUG_CAPTURE").is_some();
     let mut overlays = Vec::with_capacity(monitors.len());
     let mut cutouts = Vec::with_capacity(monitors.len());
     for monitor in monitors {
@@ -362,7 +402,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             level: OverlayLevel::AboveStatus,
             input: OverlayInput::Regions,
             keys: KeyPolicy::None,
-            exclude_from_capture: true,
+            exclude_from_capture: !cutout_capturable,
             ..Default::default()
         };
         let cutout_spec = OverlaySpec::new("Peel cutout", (1.0, 1.0), cutout::view)
@@ -375,6 +415,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Arc::clone(&dismiss_handle),
                 Arc::clone(&note_editor),
                 Arc::clone(&visible),
+                Arc::clone(&pointer_active),
+                Arc::clone(&undo_active),
                 monitor,
                 available_monitors.clone(),
             ),
@@ -397,6 +439,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app: app.handle(),
         stop: Arc::clone(&stop),
         capture_active: Arc::clone(&capture_active),
+        pointer_active: Arc::clone(&pointer_active),
+        undo_active: Arc::clone(&undo_active),
     });
 
     let tray_controller = Arc::clone(&controller);
@@ -418,11 +462,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let input_controller = Arc::clone(&controller);
     let hotkey_controller = Arc::clone(&controller);
+    let undo_controller = Arc::clone(&controller);
     native::spawn_input_monitor(
         Arc::clone(&stop),
         capture_active,
+        pointer_active,
+        undo_active,
         move |sample| input_controller.handle_input(sample),
         move || hotkey_controller.begin_capture(),
+        move || undo_controller.undo_annotations(),
     );
 
     app.run();
